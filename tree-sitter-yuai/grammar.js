@@ -18,7 +18,13 @@ module.exports = grammar({
 
     comment: ($) => token(seq("//", /.*/)),
 
-    import_declaration: ($) => seq("import", $.string, optional(";")),
+    import_declaration: ($) =>
+      seq(
+        "import",
+        optional(seq("{", commaSep(choice($.type_identifier, $.identifier)), "}", "from")),
+        $.string,
+        optional(";"),
+      ),
 
     target_declaration: ($) =>
       seq("target", field("name", $.identifier), "=", $.target_predicate, optional(";")),

@@ -31,7 +31,7 @@ pub fn compile(source: &str) -> Result<Bundle, CompileError> {
 /// Compile a `.yuai` file from disk, resolving relative `import "..."` modules recursively.
 pub fn compile_file(path: &Path) -> Result<Bundle, CompileError> {
     let mut visited = BTreeSet::new();
-    let bundle = compile_file_recursive(path, &mut visited)?;
+    let (bundle, _) = compile_file_recursive(path, &mut visited)?;
     validate_bundle(&bundle)?;
     Ok(bundle)
 }
@@ -52,56 +52,139 @@ fn validate_bundle(bundle: &Bundle) -> Result<(), CompileError> {
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+struct ImportDecl {
+    path: String,
+    /// `Some(names)` for selective `import { A, B } from "./file.yuai"`, `None` for wildcard.
+    names: Option<Vec<String>>,
+}
+
 fn compile_file_recursive(
     path: &Path,
     visited: &mut BTreeSet<PathBuf>,
-) -> Result<Bundle, CompileError> {
+) -> Result<(Bundle, BTreeSet<String>), CompileError> {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if !visited.insert(canon.clone()) {
-        return Ok(Bundle {
-            version: BUNDLE_VERSION,
-            entry: String::new(),
-            targets: Vec::new(),
-            requires: BundleRequires::default(),
-            schemas: Vec::new(),
-            sources: Vec::new(),
-            components: Vec::new(),
-        });
-    }
     let src = std::fs::read_to_string(path).map_err(|e| CompileError {
         message: format!("failed to read '{}': {}", path.display(), e),
         line: 1,
         col: 1,
     })?;
+    if !visited.insert(canon.clone()) {
+        return Ok((
+            Bundle {
+                version: BUNDLE_VERSION,
+                entry: String::new(),
+                targets: Vec::new(),
+                requires: BundleRequires::default(),
+                schemas: Vec::new(),
+                sources: Vec::new(),
+                components: Vec::new(),
+            },
+            BTreeSet::new(),
+        ));
+    }
+
     let mut parser = Parser::new(&src);
     let (mut main_bundle, imports) = parser.parse_program()?;
 
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut merged_targets = Vec::new();
-    let mut merged_schemas = Vec::new();
-    let mut merged_sources = Vec::new();
-    let mut merged_components = Vec::new();
-
-    for rel in imports {
-        let imp_path = base_dir.join(&rel);
-        let imp_bundle = compile_file_recursive(&imp_path, visited)?;
-        merged_targets.extend(imp_bundle.targets);
-        merged_schemas.extend(imp_bundle.schemas);
-        merged_sources.extend(imp_bundle.sources);
-        merged_components.extend(imp_bundle.components);
+    // Record symbols directly defined by this file
+    let mut direct_exports: BTreeSet<String> = BTreeSet::new();
+    for t in &main_bundle.targets {
+        direct_exports.insert(t.name.clone());
+    }
+    for s in &main_bundle.schemas {
+        direct_exports.insert(s.name.clone());
+    }
+    for s in &main_bundle.sources {
+        direct_exports.insert(s.name.clone());
+    }
+    for c in &main_bundle.components {
+        direct_exports.insert(c.name.clone());
     }
 
-    merged_targets.extend(main_bundle.targets);
-    merged_schemas.extend(main_bundle.schemas);
-    merged_sources.extend(main_bundle.sources);
-    merged_components.extend(main_bundle.components);
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut merged_targets: Vec<TargetDef> = Vec::new();
+    let mut merged_schemas: Vec<SchemaDef> = Vec::new();
+    let mut merged_sources: Vec<SourceDef> = Vec::new();
+    let mut merged_components: Vec<ComponentDef> = Vec::new();
+
+    for imp in imports {
+        let imp_path = base_dir.join(&imp.path);
+        let mut branch_visited = visited.clone();
+        let (imp_bundle, imp_direct) = compile_file_recursive(&imp_path, &mut branch_visited)?;
+
+        if let Some(ref requested) = imp.names {
+            for name in requested {
+                if !imp_direct.contains(name) {
+                    return Err(CompileError {
+                        message: format!(
+                            "imported symbol '{}' not found in '{}'",
+                            name, imp.path
+                        ),
+                        line: 1,
+                        col: 1,
+                    });
+                }
+            }
+        }
+
+        // Keep requested direct symbols AND transitive dependencies required by imported symbols
+        let keep_symbol = |name: &String| -> bool {
+            match imp.names.as_ref() {
+                None => true,
+                Some(req) => !imp_direct.contains(name) || req.contains(name),
+            }
+        };
+
+        for t in imp_bundle.targets {
+            if keep_symbol(&t.name) && !merged_targets.iter().any(|x| x.name == t.name) {
+                merged_targets.push(t);
+            }
+        }
+        for s in imp_bundle.schemas {
+            if keep_symbol(&s.name) && !merged_schemas.iter().any(|x| x.name == s.name) {
+                merged_schemas.push(s);
+            }
+        }
+        for s in imp_bundle.sources {
+            if keep_symbol(&s.name) && !merged_sources.iter().any(|x| x.name == s.name) {
+                merged_sources.push(s);
+            }
+        }
+        for c in imp_bundle.components {
+            if keep_symbol(&c.name) && !merged_components.iter().any(|x| x.name == c.name) {
+                merged_components.push(c);
+            }
+        }
+    }
+
+    for t in main_bundle.targets {
+        if !merged_targets.iter().any(|x| x.name == t.name) {
+            merged_targets.push(t);
+        }
+    }
+    for s in main_bundle.schemas {
+        if !merged_schemas.iter().any(|x| x.name == s.name) {
+            merged_schemas.push(s);
+        }
+    }
+    for s in main_bundle.sources {
+        if !merged_sources.iter().any(|x| x.name == s.name) {
+            merged_sources.push(s);
+        }
+    }
+    for c in main_bundle.components {
+        if !merged_components.iter().any(|x| x.name == c.name) {
+            merged_components.push(c);
+        }
+    }
 
     main_bundle.targets = merged_targets;
     main_bundle.schemas = merged_schemas;
     main_bundle.sources = merged_sources;
     main_bundle.components = merged_components;
     main_bundle.requires = crate::ports::compute_requires(&main_bundle);
-    Ok(main_bundle)
+    Ok((main_bundle, direct_exports))
 }
 
 struct Parser<'a> {
@@ -254,7 +337,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_program(&mut self) -> Result<(Bundle, Vec<String>), CompileError> {
+    fn parse_program(&mut self) -> Result<(Bundle, Vec<ImportDecl>), CompileError> {
         let mut imports = Vec::new();
         let mut targets = Vec::new();
         let mut schemas = Vec::new();
@@ -268,11 +351,7 @@ impl<'a> Parser<'a> {
             }
             let kw = self.parse_ident()?;
             match kw.as_str() {
-                "import" => {
-                    let rel = self.parse_raw_string()?;
-                    let _ = self.consume_str(";");
-                    imports.push(rel);
-                }
+                "import" => imports.push(self.parse_import_decl()?),
                 "target" => targets.push(self.parse_target_def()?),
                 "schema" => schemas.push(self.parse_schema()?),
                 "source" => sources.push(self.parse_source()?),
@@ -299,6 +378,38 @@ impl<'a> Parser<'a> {
         };
         bundle.requires = crate::ports::compute_requires(&bundle);
         Ok((bundle, imports))
+    }
+
+    fn parse_import_decl(&mut self) -> Result<ImportDecl, CompileError> {
+        self.skip_ws();
+        if self.consume_str("{") {
+            let mut names = Vec::new();
+            loop {
+                self.skip_ws();
+                if self.consume_str("}") {
+                    break;
+                }
+                names.push(self.parse_ident()?);
+                if !self.consume_str(",") {
+                    self.expect_str("}")?;
+                    break;
+                }
+            }
+            let from_kw = self.parse_ident()?;
+            if from_kw != "from" {
+                return self.err(format!("expected 'from' after import list, got '{}'", from_kw));
+            }
+            let path = self.parse_raw_string()?;
+            let _ = self.consume_str(";");
+            Ok(ImportDecl {
+                path,
+                names: Some(names),
+            })
+        } else {
+            let path = self.parse_raw_string()?;
+            let _ = self.consume_str(";");
+            Ok(ImportDecl { path, names: None })
+        }
     }
 
     fn parse_target_def(&mut self) -> Result<TargetDef, CompileError> {

@@ -415,6 +415,43 @@ component Main { fun render { <Child /> } }
         assert!(err.message.contains("missing required property `label`"));
     }
 
+    #[test]
+    fn named_imports_validate_symbols() {
+        let dir = std::env::temp_dir().join("yuai_test_named_imports");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(
+            dir.join("lib.yuai"),
+            r#"
+component Used { fun render { <Text>"ok"</Text> } }
+component Unused { fun render { <Text>"unused"</Text> } }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("good.yuai"),
+            r#"
+import { Used } from "./lib.yuai"
+component Main { fun render { <Used /> } }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("bad.yuai"),
+            r#"
+import { DoesNotExist } from "./lib.yuai"
+component Main { fun render { <Text>"hi"</Text> } }
+"#,
+        )
+        .unwrap();
+
+        let ok = compile_file(&dir.join("good.yuai")).expect("named import should succeed");
+        assert!(ok.get_component("Used").is_some());
+
+        let err = compile_file(&dir.join("bad.yuai")).unwrap_err();
+        assert!(err.message.contains("imported symbol 'DoesNotExist' not found"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn find_all_tag_ids(nodes: &[RenderedNode], target: &str) -> Vec<u32> {
         let mut out = Vec::new();
         for n in nodes {
