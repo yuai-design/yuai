@@ -5,6 +5,8 @@ pub mod compiler;
 #[cfg(feature = "cli")]
 pub mod dev;
 pub mod ffi;
+#[cfg(feature = "compiler")]
+pub mod highlight;
 pub mod html;
 pub mod ir;
 #[cfg(feature = "compiler")]

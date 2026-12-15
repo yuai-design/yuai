@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use yuai::codegen;
 use yuai::dev;
+use yuai::highlight;
 use yuai::html;
 use yuai::lsp;
 use yuai::ports;
@@ -71,6 +72,14 @@ enum Commands {
         /// Optional output file (defaults to stdout)
         #[arg(short, long)]
         out: Option<PathBuf>,
+    },
+    /// Tokenize a .yuai or shell snippet into syntax-highlighting JSON tokens
+    Tokenize {
+        /// Path to source file
+        input: PathBuf,
+        /// Language ("yuai" or "sh")
+        #[arg(short, long, default_value = "yuai")]
+        lang: String,
     },
     /// Build a static, SEO-indexable HTML site + .ybc + .css + embedded .ysnap for client hydration
     BuildStatic {
@@ -280,6 +289,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        Commands::Tokenize { input, lang } => {
+            let src = fs::read_to_string(&input)?;
+            let tokens = highlight::tokenize(&src, &lang);
+            println!("{}", serde_json::to_string_pretty(&tokens)?);
+        }
+
         Commands::BuildStatic {
             input,
             out_dir,
@@ -326,7 +341,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let mut any_resolved = false;
                 for (demand_id, key) in pending {
-                    if let Some(val) = fixtures.get(&key) {
+                    if let Some(val) = fixtures.get(&demand_id).or_else(|| fixtures.get(&key)) {
                         out = vm.dispatch(InputEvent::DataResult {
                             demand_id,
                             ok: true,
@@ -442,7 +457,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let mut any_resolved = false;
                 for (demand_id, key) in pending {
-                    if let Some(val) = fixtures.get(&key) {
+                    if let Some(val) = fixtures.get(&demand_id).or_else(|| fixtures.get(&key)) {
                         out = vm.dispatch(InputEvent::DataResult {
                             demand_id,
                             ok: true,
