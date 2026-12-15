@@ -21,17 +21,229 @@ impl fmt::Display for CompileError {
 impl std::error::Error for CompileError {}
 
 /// Compile a `.yuai` source string into a typechecked `Bundle`.
+/// Supports inline `module foo { ... }` blocks and `use` statements.
 pub fn compile(source: &str) -> Result<Bundle, CompileError> {
     let mut parser = Parser::new(source);
-    let (bundle, _imports) = parser.parse_program()?;
-    validate_bundle(&bundle)?;
-    Ok(bundle)
+    let parsed_mods = parser.parse_module_items("")?;
+    compile_parsed_modules(parsed_mods, Some(0))
 }
 
-/// Compile a `.yuai` file from disk, resolving relative `import "..."` modules recursively.
+#[derive(Debug, Clone)]
+enum UseTree {
+    /// `use a::b::Item` or `use Item`
+    Single(Vec<String>),
+    /// `use a::b::*`
+    Glob(Vec<String>),
+    /// `use a::b::{Item1, Item2}`
+    Group(Vec<String>, Vec<String>),
+}
+
+struct ParsedModule {
+    namespace: String,
+    uses: Vec<UseTree>,
+    targets: Vec<TargetDef>,
+    schemas: Vec<SchemaDef>,
+    sources: Vec<SourceDef>,
+    components: Vec<ComponentDef>,
+    entry_hint: Option<String>,
+}
+
+/// Compile a `.yuai` project rooted at `path`'s parent directory using directory-based namespacing,
+/// inline `module foo { ... }` blocks, and Rust-style `use` statements.
 pub fn compile_file(path: &Path) -> Result<Bundle, CompileError> {
-    let mut visited = BTreeSet::new();
-    let (bundle, _) = compile_file_recursive(path, &mut visited)?;
+    let root_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let entry_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+
+    let mut files = Vec::new();
+    collect_yuai_files(root_dir, &mut files)?;
+    files.sort();
+
+    let mut all_mods = Vec::new();
+    let mut entry_mod_idx = None;
+
+    for file_path in &files {
+        let src = std::fs::read_to_string(file_path).map_err(|e| CompileError {
+            message: format!("failed to read '{}': {}", file_path.display(), e),
+            line: 1,
+            col: 1,
+        })?;
+        let ns = namespace_for_file(root_dir, file_path);
+        let file_canon = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.clone());
+        let is_entry = file_canon == entry_canon;
+        let mut parser = Parser::new(&src);
+        let mods = parser.parse_module_items(&ns)?;
+        if is_entry && !mods.is_empty() {
+            entry_mod_idx = Some(all_mods.len());
+        }
+        all_mods.extend(mods);
+    }
+
+    compile_parsed_modules(all_mods, entry_mod_idx)
+}
+
+fn compile_parsed_modules(
+    parsed_mods: Vec<ParsedModule>,
+    entry_mod_idx: Option<usize>,
+) -> Result<Bundle, CompileError> {
+    let mut global_symbols: BTreeSet<String> = BTreeSet::new();
+    let mut ns_members: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+
+    for pm in &parsed_mods {
+        let qualify = |name: &str| -> String {
+            if pm.namespace.is_empty() {
+                name.to_string()
+            } else {
+                format!("{}::{}", pm.namespace, name)
+            }
+        };
+        for t in &pm.targets {
+            global_symbols.insert(qualify(&t.name));
+            ns_members.entry(pm.namespace.clone()).or_default().push(t.name.clone());
+        }
+        for s in &pm.schemas {
+            global_symbols.insert(qualify(&s.name));
+            ns_members.entry(pm.namespace.clone()).or_default().push(s.name.clone());
+        }
+        for s in &pm.sources {
+            global_symbols.insert(qualify(&s.name));
+            ns_members.entry(pm.namespace.clone()).or_default().push(s.name.clone());
+        }
+        for c in &pm.components {
+            global_symbols.insert(qualify(&c.name));
+            ns_members.entry(pm.namespace.clone()).or_default().push(c.name.clone());
+        }
+    }
+
+    let mut merged_targets = Vec::new();
+    let mut merged_schemas = Vec::new();
+    let mut merged_sources = Vec::new();
+    let mut merged_components = Vec::new();
+    let mut entry_name = String::new();
+
+    for (idx, pm) in parsed_mods.into_iter().enumerate() {
+        let mut scope: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+
+        // 1. All symbols in the module's own namespace are directly in scope
+        if let Some(members) = ns_members.get(&pm.namespace) {
+            for m in members {
+                let q = if pm.namespace.is_empty() {
+                    m.clone()
+                } else {
+                    format!("{}::{}", pm.namespace, m)
+                };
+                scope.insert(m.clone(), q);
+            }
+        }
+
+        // 2. Process Rust-style `use` statements
+        for u in &pm.uses {
+            match u {
+                UseTree::Single(segs) => {
+                    let q = segs.join("::");
+                    if !global_symbols.contains(&q) {
+                        return Err(CompileError {
+                            message: format!("unresolved `use {}`", q),
+                            line: 1,
+                            col: 1,
+                        });
+                    }
+                    if let Some(short) = segs.last() {
+                        scope.insert(short.clone(), q);
+                    }
+                }
+                UseTree::Glob(prefix) => {
+                    let target_ns = prefix.join("::");
+                    let Some(members) = ns_members.get(&target_ns) else {
+                        return Err(CompileError {
+                            message: format!("unresolved namespace `{}::*`", target_ns),
+                            line: 1,
+                            col: 1,
+                        });
+                    };
+                    for m in members {
+                        let q = if target_ns.is_empty() {
+                            m.clone()
+                        } else {
+                            format!("{}::{}", target_ns, m)
+                        };
+                        scope.insert(m.clone(), q);
+                    }
+                }
+                UseTree::Group(prefix, names) => {
+                    let target_ns = prefix.join("::");
+                    for name in names {
+                        let q = if target_ns.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{}::{}", target_ns, name)
+                        };
+                        if !global_symbols.contains(&q) {
+                            return Err(CompileError {
+                                message: format!("unresolved `use {}`", q),
+                                line: 1,
+                                col: 1,
+                            });
+                        }
+                        scope.insert(name.clone(), q);
+                    }
+                }
+            }
+        }
+
+        let qualify_own = |name: &str| -> String {
+            if pm.namespace.is_empty() {
+                name.to_string()
+            } else {
+                format!("{}::{}", pm.namespace, name)
+            }
+        };
+
+        if Some(idx) == entry_mod_idx {
+            if let Some(ref hint) = pm.entry_hint {
+                entry_name = qualify_own(hint);
+            }
+        }
+
+        for mut t in pm.targets {
+            t.name = qualify_own(&t.name);
+            merged_targets.push(t);
+        }
+        for mut s in pm.schemas {
+            s.name = qualify_own(&s.name);
+            merged_schemas.push(s);
+        }
+        for mut s in pm.sources {
+            s.name = qualify_own(&s.name);
+            merged_sources.push(s);
+        }
+        for mut c in pm.components {
+            c.name = qualify_own(&c.name);
+            resolve_ui_scopes(&mut c.render, &scope);
+            merged_components.push(c);
+        }
+    }
+
+    if entry_name.is_empty() {
+        entry_name = merged_components
+            .iter()
+            .find(|c| c.name == "Main" || c.name == "App")
+            .or_else(|| merged_components.first())
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+    }
+
+    let mut bundle = Bundle {
+        version: BUNDLE_VERSION,
+        entry: entry_name,
+        targets: merged_targets,
+        requires: BundleRequires::default(),
+        schemas: merged_schemas,
+        sources: merged_sources,
+        components: merged_components,
+    };
+    bundle.requires = crate::ports::compute_requires(&bundle);
     validate_bundle(&bundle)?;
     Ok(bundle)
 }
@@ -52,139 +264,93 @@ fn validate_bundle(bundle: &Bundle) -> Result<(), CompileError> {
     Ok(())
 }
 
-#[derive(Debug, Clone)]
-struct ImportDecl {
-    path: String,
-    /// `Some(names)` for selective `import { A, B } from "./file.yuai"`, `None` for wildcard.
-    names: Option<Vec<String>>,
-}
-
-fn compile_file_recursive(
-    path: &Path,
-    visited: &mut BTreeSet<PathBuf>,
-) -> Result<(Bundle, BTreeSet<String>), CompileError> {
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let src = std::fs::read_to_string(path).map_err(|e| CompileError {
-        message: format!("failed to read '{}': {}", path.display(), e),
+fn collect_yuai_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CompileError> {
+    let entries = std::fs::read_dir(dir).map_err(|e| CompileError {
+        message: format!("failed to read dir '{}': {}", dir.display(), e),
         line: 1,
         col: 1,
     })?;
-    if !visited.insert(canon.clone()) {
-        return Ok((
-            Bundle {
-                version: BUNDLE_VERSION,
-                entry: String::new(),
-                targets: Vec::new(),
-                requires: BundleRequires::default(),
-                schemas: Vec::new(),
-                sources: Vec::new(),
-                components: Vec::new(),
-            },
-            BTreeSet::new(),
-        ));
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if !name.starts_with('.') && name != "target" && name != "node_modules" {
+                collect_yuai_files(&p, out)?;
+            }
+        } else if p.extension().and_then(|s| s.to_str()) == Some("yuai") {
+            out.push(p);
+        }
     }
+    Ok(())
+}
 
-    let mut parser = Parser::new(&src);
-    let (mut main_bundle, imports) = parser.parse_program()?;
+fn namespace_for_file(root_dir: &Path, file_path: &Path) -> String {
+    let parent = file_path.parent().unwrap_or(root_dir);
+    let rel = parent.strip_prefix(root_dir).unwrap_or(Path::new(""));
+    rel.components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect::<Vec<_>>()
+        .join("::")
+}
 
-    // Record symbols directly defined by this file
-    let mut direct_exports: BTreeSet<String> = BTreeSet::new();
-    for t in &main_bundle.targets {
-        direct_exports.insert(t.name.clone());
+fn resolve_name(name: &str, scope: &std::collections::BTreeMap<String, String>) -> String {
+    if name.contains("::") {
+        name.to_string()
+    } else {
+        scope.get(name).cloned().unwrap_or_else(|| name.to_string())
     }
-    for s in &main_bundle.schemas {
-        direct_exports.insert(s.name.clone());
-    }
-    for s in &main_bundle.sources {
-        direct_exports.insert(s.name.clone());
-    }
-    for c in &main_bundle.components {
-        direct_exports.insert(c.name.clone());
-    }
+}
 
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut merged_targets: Vec<TargetDef> = Vec::new();
-    let mut merged_schemas: Vec<SchemaDef> = Vec::new();
-    let mut merged_sources: Vec<SourceDef> = Vec::new();
-    let mut merged_components: Vec<ComponentDef> = Vec::new();
-
-    for imp in imports {
-        let imp_path = base_dir.join(&imp.path);
-        let mut branch_visited = visited.clone();
-        let (imp_bundle, imp_direct) = compile_file_recursive(&imp_path, &mut branch_visited)?;
-
-        if let Some(ref requested) = imp.names {
-            for name in requested {
-                if !imp_direct.contains(name) {
-                    return Err(CompileError {
-                        message: format!(
-                            "imported symbol '{}' not found in '{}'",
-                            name, imp.path
-                        ),
-                        line: 1,
-                        col: 1,
-                    });
+fn resolve_ui_scopes(nodes: &mut [UiNode], scope: &std::collections::BTreeMap<String, String>) {
+    for node in nodes {
+        match node {
+            UiNode::Element {
+                events, children, ..
+            } => {
+                for ev in events {
+                    for op in &mut ev.handler.ops {
+                        if let Op::InvokeCommand { source, .. } = op {
+                            *source = resolve_name(source, scope);
+                        }
+                    }
+                }
+                resolve_ui_scopes(children, scope);
+            }
+            UiNode::When {
+                source,
+                pending,
+                failed,
+                stale,
+                ready,
+                ..
+            } => {
+                *source = resolve_name(source, scope);
+                resolve_ui_scopes(pending, scope);
+                resolve_ui_scopes(failed, scope);
+                resolve_ui_scopes(stale, scope);
+                resolve_ui_scopes(ready, scope);
+            }
+            UiNode::WhenTarget { arms } => {
+                for (_, body) in arms {
+                    resolve_ui_scopes(body, scope);
                 }
             }
-        }
-
-        // Keep requested direct symbols AND transitive dependencies required by imported symbols
-        let keep_symbol = |name: &String| -> bool {
-            match imp.names.as_ref() {
-                None => true,
-                Some(req) => !imp_direct.contains(name) || req.contains(name),
+            UiNode::For { body, .. } => resolve_ui_scopes(body, scope),
+            UiNode::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                resolve_ui_scopes(then_branch, scope);
+                resolve_ui_scopes(else_branch, scope);
             }
-        };
-
-        for t in imp_bundle.targets {
-            if keep_symbol(&t.name) && !merged_targets.iter().any(|x| x.name == t.name) {
-                merged_targets.push(t);
+            UiNode::ComponentRef { name, children, .. } => {
+                *name = resolve_name(name, scope);
+                resolve_ui_scopes(children, scope);
             }
-        }
-        for s in imp_bundle.schemas {
-            if keep_symbol(&s.name) && !merged_schemas.iter().any(|x| x.name == s.name) {
-                merged_schemas.push(s);
-            }
-        }
-        for s in imp_bundle.sources {
-            if keep_symbol(&s.name) && !merged_sources.iter().any(|x| x.name == s.name) {
-                merged_sources.push(s);
-            }
-        }
-        for c in imp_bundle.components {
-            if keep_symbol(&c.name) && !merged_components.iter().any(|x| x.name == c.name) {
-                merged_components.push(c);
-            }
+            _ => {}
         }
     }
-
-    for t in main_bundle.targets {
-        if !merged_targets.iter().any(|x| x.name == t.name) {
-            merged_targets.push(t);
-        }
-    }
-    for s in main_bundle.schemas {
-        if !merged_schemas.iter().any(|x| x.name == s.name) {
-            merged_schemas.push(s);
-        }
-    }
-    for s in main_bundle.sources {
-        if !merged_sources.iter().any(|x| x.name == s.name) {
-            merged_sources.push(s);
-        }
-    }
-    for c in main_bundle.components {
-        if !merged_components.iter().any(|x| x.name == c.name) {
-            merged_components.push(c);
-        }
-    }
-
-    main_bundle.targets = merged_targets;
-    main_bundle.schemas = merged_schemas;
-    main_bundle.sources = merged_sources;
-    main_bundle.components = merged_components;
-    main_bundle.requires = crate::ports::compute_requires(&main_bundle);
-    Ok((main_bundle, direct_exports))
 }
 
 struct Parser<'a> {
@@ -337,21 +503,44 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_program(&mut self) -> Result<(Bundle, Vec<ImportDecl>), CompileError> {
-        let mut imports = Vec::new();
+    fn parse_module_items(&mut self, base_ns: &str) -> Result<Vec<ParsedModule>, CompileError> {
+        self.parse_module_body(base_ns, false)
+    }
+
+    fn parse_module_body(
+        &mut self,
+        ns: &str,
+        stop_at_brace: bool,
+    ) -> Result<Vec<ParsedModule>, CompileError> {
+        let mut uses = Vec::new();
         let mut targets = Vec::new();
         let mut schemas = Vec::new();
         let mut sources = Vec::new();
         let mut components = Vec::new();
+        let mut sub_modules = Vec::new();
 
         loop {
             self.skip_ws();
             if self.is_eof() {
                 break;
             }
+            if stop_at_brace && self.consume_str("}") {
+                break;
+            }
             let kw = self.parse_ident()?;
             match kw.as_str() {
-                "import" => imports.push(self.parse_import_decl()?),
+                "use" => uses.push(self.parse_use_decl()?),
+                "module" => {
+                    let mod_name = self.parse_ident()?;
+                    self.expect_str("{")?;
+                    let child_ns = if ns.is_empty() {
+                        mod_name
+                    } else {
+                        format!("{}::{}", ns, mod_name)
+                    };
+                    let nested = self.parse_module_body(&child_ns, true)?;
+                    sub_modules.extend(nested);
+                }
                 "target" => targets.push(self.parse_target_def()?),
                 "schema" => schemas.push(self.parse_schema()?),
                 "source" => sources.push(self.parse_source()?),
@@ -360,55 +549,55 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let entry = components
+        let entry_hint = components
             .iter()
             .find(|c| c.name == "Main" || c.name == "App")
             .or_else(|| components.first())
-            .map(|c| c.name.clone())
-            .unwrap_or_default();
+            .map(|c| c.name.clone());
 
-        let mut bundle = Bundle {
-            version: BUNDLE_VERSION,
-            entry,
+        let mut out = vec![ParsedModule {
+            namespace: ns.to_string(),
+            uses,
             targets,
-            requires: BundleRequires::default(),
             schemas,
             sources,
             components,
-        };
-        bundle.requires = crate::ports::compute_requires(&bundle);
-        Ok((bundle, imports))
+            entry_hint,
+        }];
+        out.extend(sub_modules);
+        Ok(out)
     }
 
-    fn parse_import_decl(&mut self) -> Result<ImportDecl, CompileError> {
-        self.skip_ws();
-        if self.consume_str("{") {
-            let mut names = Vec::new();
-            loop {
-                self.skip_ws();
-                if self.consume_str("}") {
-                    break;
-                }
-                names.push(self.parse_ident()?);
-                if !self.consume_str(",") {
-                    self.expect_str("}")?;
-                    break;
-                }
+    fn parse_use_decl(&mut self) -> Result<UseTree, CompileError> {
+        let mut prefix = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.consume_str("*") {
+                let _ = self.consume_str(";");
+                return Ok(UseTree::Glob(prefix));
             }
-            let from_kw = self.parse_ident()?;
-            if from_kw != "from" {
-                return self.err(format!("expected 'from' after import list, got '{}'", from_kw));
+            if self.consume_str("{") {
+                let mut names = Vec::new();
+                loop {
+                    self.skip_ws();
+                    if self.consume_str("}") {
+                        break;
+                    }
+                    names.push(self.parse_ident()?);
+                    if !self.consume_str(",") {
+                        self.expect_str("}")?;
+                        break;
+                    }
+                }
+                let _ = self.consume_str(";");
+                return Ok(UseTree::Group(prefix, names));
             }
-            let path = self.parse_raw_string()?;
-            let _ = self.consume_str(";");
-            Ok(ImportDecl {
-                path,
-                names: Some(names),
-            })
-        } else {
-            let path = self.parse_raw_string()?;
-            let _ = self.consume_str(";");
-            Ok(ImportDecl { path, names: None })
+            let seg = self.parse_ident()?;
+            prefix.push(seg);
+            if !self.consume_str("::") {
+                let _ = self.consume_str(";");
+                return Ok(UseTree::Single(prefix));
+            }
         }
     }
 
@@ -896,37 +1085,61 @@ impl<'a> Parser<'a> {
 
     fn parse_element(&mut self) -> Result<UiNode, CompileError> {
         self.expect_str("<")?;
-        let tag = self.parse_ident()?;
+        let mut tag = self.parse_ident()?;
+        let mut style_ref = None;
 
-        // Optional ::styleName(args)
-        let style_ref = if self.peek_str("::") {
+        // Disambiguate `<components::Hero />` (qualified component path) from `<Column::hero>` (style ref).
+        while self.peek_str("::") {
             self.advance();
             self.advance();
-            let sname = self.parse_ident()?;
-            let mut args = Vec::new();
-            if self.peek_str("(") {
-                self.advance();
-                loop {
-                    self.skip_ws();
-                    if self.consume_str(")") {
-                        break;
-                    }
-                    args.push(self.parse_expr_chunk()?);
-                    if !self.consume_str(",") {
-                        self.expect_str(")")?;
-                        break;
+            let next_seg = self.parse_ident()?;
+            let is_ns_segment = tag
+                .chars()
+                .next()
+                .map(|c| c.is_lowercase())
+                .unwrap_or(false)
+                && (next_seg
+                    .chars()
+                    .next()
+                    .map(|c| c.is_uppercase())
+                    .unwrap_or(false)
+                    || self.peek_str("::"));
+
+            if is_ns_segment {
+                tag = format!("{}::{}", tag, next_seg);
+            } else {
+                let mut args = Vec::new();
+                if self.peek_str("(") {
+                    self.advance();
+                    loop {
+                        self.skip_ws();
+                        if self.consume_str(")") {
+                            break;
+                        }
+                        args.push(self.parse_expr_chunk()?);
+                        if !self.consume_str(",") {
+                            self.expect_str(")")?;
+                            break;
+                        }
                     }
                 }
+                style_ref = Some(StyleRef {
+                    name: next_seg,
+                    args,
+                });
+                break;
             }
-            Some(StyleRef { name: sname, args })
-        } else {
-            None
-        };
+        }
 
         let mut attrs = Vec::new();
         let mut events = Vec::new();
         let mut props = Vec::new();
-        let is_component = tag.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
+        let last_seg = tag.rsplit("::").next().unwrap_or(&tag);
+        let is_component = last_seg
+            .chars()
+            .next()
+            .map(|c| c.is_uppercase())
+            .unwrap_or(false)
             && !is_portable_primitive(&tag);
 
         loop {

@@ -1,7 +1,7 @@
 ; Keywords
 [
-  "import"
-  "from"
+  "use"
+  "module"
   "target"
   "schema"
   "source"

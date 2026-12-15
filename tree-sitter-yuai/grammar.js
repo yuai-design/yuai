@@ -8,7 +8,8 @@ module.exports = grammar({
     source_file: ($) =>
       repeat(
         choice(
-          $.import_declaration,
+          $.use_declaration,
+          $.module_declaration,
           $.target_declaration,
           $.schema_declaration,
           $.source_declaration,
@@ -18,11 +19,33 @@ module.exports = grammar({
 
     comment: ($) => token(seq("//", /.*/)),
 
-    import_declaration: ($) =>
+    module_declaration: ($) =>
       seq(
-        "import",
-        optional(seq("{", commaSep(choice($.type_identifier, $.identifier)), "}", "from")),
-        $.string,
+        "module",
+        field("name", $.identifier),
+        "{",
+        repeat(
+          choice(
+            $.use_declaration,
+            $.module_declaration,
+            $.target_declaration,
+            $.schema_declaration,
+            $.source_declaration,
+            $.component_declaration,
+          ),
+        ),
+        "}",
+      ),
+
+    use_declaration: ($) =>
+      seq(
+        "use",
+        repeat(seq($.identifier, "::")),
+        choice(
+          "*",
+          seq("{", commaSep(choice($.type_identifier, $.identifier)), "}"),
+          choice($.type_identifier, $.identifier),
+        ),
         optional(";"),
       ),
 

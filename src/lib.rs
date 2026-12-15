@@ -416,39 +416,64 @@ component Main { fun render { <Child /> } }
     }
 
     #[test]
-    fn named_imports_validate_symbols() {
-        let dir = std::env::temp_dir().join("yuai_test_named_imports");
-        let _ = std::fs::create_dir_all(&dir);
+    fn directory_namespacing_use_and_inline_modules() {
+        let dir = std::env::temp_dir().join("yuai_test_dir_namespaces");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("components")).unwrap();
+
+        // Two components in `components/` reference each other directly without `use`!
         std::fs::write(
-            dir.join("lib.yuai"),
-            r#"
-component Used { fun render { <Text>"ok"</Text> } }
-component Unused { fun render { <Text>"unused"</Text> } }
-"#,
+            dir.join("components/Badge.yuai"),
+            r#"component Badge { fun render { <Text>"badge"</Text> } }"#,
         )
         .unwrap();
         std::fs::write(
-            dir.join("good.yuai"),
-            r#"
-import { Used } from "./lib.yuai"
-component Main { fun render { <Used /> } }
-"#,
+            dir.join("components/Hero.yuai"),
+            r#"component Hero { fun render { <Column><Badge /><Text>"hero"</Text></Column> } }"#,
         )
         .unwrap();
         std::fs::write(
-            dir.join("bad.yuai"),
+            dir.join("components/Footer.yuai"),
+            r#"component Footer { fun render { <Text>"footer"</Text> } }"#,
+        )
+        .unwrap();
+
+        // Main uses destructured `use`, qualified `<components::Footer />`, and inline `module`!
+        std::fs::write(
+            dir.join("Main.yuai"),
             r#"
-import { DoesNotExist } from "./lib.yuai"
-component Main { fun render { <Text>"hi"</Text> } }
+use components::{Hero}
+use extras::Tag
+
+module extras {
+  component Tag { fun render { <Text>"inline-mod"</Text> } }
+}
+
+component Main {
+  fun render {
+    <Column>
+      <Hero />
+      <Tag />
+      <components::Footer />
+    </Column>
+  }
+}
 "#,
         )
         .unwrap();
 
-        let ok = compile_file(&dir.join("good.yuai")).expect("named import should succeed");
-        assert!(ok.get_component("Used").is_some());
+        let bundle = compile_file(&dir.join("Main.yuai")).expect("compile namespaced project");
+        let (vm, _) = Vm::init(bundle, Route::default());
+        let html = html::render_nodes_html(&vm.rendered);
+        assert!(html.contains("badge"));
+        assert!(html.contains("hero"));
+        assert!(html.contains("inline-mod"));
+        assert!(html.contains("footer"));
 
-        let err = compile_file(&dir.join("bad.yuai")).unwrap_err();
-        assert!(err.message.contains("imported symbol 'DoesNotExist' not found"));
+        // Unresolved `use` fails cleanly
+        let bad = compile("use nope::Missing\ncomponent Main { fun render { <Text>\"x\"</Text> } }");
+        assert!(bad.unwrap_err().message.contains("unresolved `use nope::Missing`"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
