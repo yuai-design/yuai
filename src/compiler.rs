@@ -43,6 +43,10 @@ struct ParsedModule {
     uses: Vec<UseTree>,
     targets: Vec<TargetDef>,
     schemas: Vec<SchemaDef>,
+    enums: Vec<EnumDef>,
+    functions: Vec<FunDef>,
+    widgets: Vec<WidgetDef>,
+    ports: Vec<PortDef>,
     sources: Vec<SourceDef>,
     components: Vec<ComponentDef>,
     entry_hint: Option<String>,
@@ -105,6 +109,22 @@ fn compile_parsed_modules(
             global_symbols.insert(qualify(&s.name));
             ns_members.entry(pm.namespace.clone()).or_default().push(s.name.clone());
         }
+        for e in &pm.enums {
+            global_symbols.insert(qualify(&e.name));
+            ns_members.entry(pm.namespace.clone()).or_default().push(e.name.clone());
+        }
+        for f in &pm.functions {
+            global_symbols.insert(qualify(&f.name));
+            ns_members.entry(pm.namespace.clone()).or_default().push(f.name.clone());
+        }
+        for w in &pm.widgets {
+            global_symbols.insert(qualify(&w.name));
+            ns_members.entry(pm.namespace.clone()).or_default().push(w.name.clone());
+        }
+        for p in &pm.ports {
+            global_symbols.insert(qualify(&p.name));
+            ns_members.entry(pm.namespace.clone()).or_default().push(p.name.clone());
+        }
         for s in &pm.sources {
             global_symbols.insert(qualify(&s.name));
             ns_members.entry(pm.namespace.clone()).or_default().push(s.name.clone());
@@ -117,6 +137,10 @@ fn compile_parsed_modules(
 
     let mut merged_targets = Vec::new();
     let mut merged_schemas = Vec::new();
+    let mut merged_enums = Vec::new();
+    let mut merged_functions = Vec::new();
+    let mut merged_widgets = Vec::new();
+    let mut merged_ports = Vec::new();
     let mut merged_sources = Vec::new();
     let mut merged_components = Vec::new();
     let mut entry_name = String::new();
@@ -214,12 +238,32 @@ fn compile_parsed_modules(
             s.name = qualify_own(&s.name);
             merged_schemas.push(s);
         }
+        for mut e in pm.enums {
+            e.name = qualify_own(&e.name);
+            merged_enums.push(e);
+        }
+        for mut f in pm.functions {
+            f.name = qualify_own(&f.name);
+            resolve_chunk_scopes(&mut f.body, &scope);
+            merged_functions.push(f);
+        }
+        for mut w in pm.widgets {
+            w.name = qualify_own(&w.name);
+            resolve_ui_scopes(&mut w.fallback, &scope);
+            merged_widgets.push(w);
+        }
+        for p in pm.ports {
+            merged_ports.push(p);
+        }
         for mut s in pm.sources {
             s.name = qualify_own(&s.name);
             merged_sources.push(s);
         }
         for mut c in pm.components {
             c.name = qualify_own(&c.name);
+            for f in &mut c.functions {
+                resolve_chunk_scopes(&mut f.body, &scope);
+            }
             resolve_ui_scopes(&mut c.render, &scope);
             merged_components.push(c);
         }
@@ -240,6 +284,10 @@ fn compile_parsed_modules(
         targets: merged_targets,
         requires: BundleRequires::default(),
         schemas: merged_schemas,
+        enums: merged_enums,
+        functions: merged_functions,
+        widgets: merged_widgets,
+        ports: merged_ports,
         sources: merged_sources,
         components: merged_components,
     };
@@ -301,23 +349,55 @@ fn resolve_name(name: &str, scope: &std::collections::BTreeMap<String, String>) 
     }
 }
 
+fn resolve_chunk_scopes(chunk: &mut Chunk, scope: &std::collections::BTreeMap<String, String>) {
+    for op in &mut chunk.ops {
+        match op {
+            Op::InvokeCommand {
+                source,
+                ok_chunk,
+                err_chunk,
+                ..
+            } => {
+                *source = resolve_name(source, scope);
+                if let Some(c) = ok_chunk {
+                    resolve_chunk_scopes(c, scope);
+                }
+                if let Some(c) = err_chunk {
+                    resolve_chunk_scopes(c, scope);
+                }
+            }
+            Op::CallFun { name, .. } => {
+                if let Some(resolved) = scope.get(name.as_str()) {
+                    *name = resolved.clone();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn resolve_ui_scopes(nodes: &mut [UiNode], scope: &std::collections::BTreeMap<String, String>) {
     for node in nodes {
         match node {
+            UiNode::TextExpr(chunk) => resolve_chunk_scopes(chunk, scope),
             UiNode::Element {
-                events, children, ..
+                attrs,
+                events,
+                children,
+                ..
             } => {
+                for a in attrs {
+                    resolve_chunk_scopes(&mut a.value, scope);
+                }
                 for ev in events {
-                    for op in &mut ev.handler.ops {
-                        if let Op::InvokeCommand { source, .. } = op {
-                            *source = resolve_name(source, scope);
-                        }
-                    }
+                    resolve_chunk_scopes(&mut ev.handler, scope);
                 }
                 resolve_ui_scopes(children, scope);
             }
             UiNode::When {
                 source,
+                args,
+                stream_ops,
                 pending,
                 failed,
                 stale,
@@ -325,29 +405,91 @@ fn resolve_ui_scopes(nodes: &mut [UiNode], scope: &std::collections::BTreeMap<St
                 ..
             } => {
                 *source = resolve_name(source, scope);
+                for (_, a) in args {
+                    resolve_chunk_scopes(a, scope);
+                }
+                for sop in stream_ops {
+                    if let StreamOp::Fold { init, reducer, .. } = sop {
+                        resolve_chunk_scopes(init, scope);
+                        resolve_chunk_scopes(reducer, scope);
+                    }
+                }
                 resolve_ui_scopes(pending, scope);
                 resolve_ui_scopes(failed, scope);
                 resolve_ui_scopes(stale, scope);
                 resolve_ui_scopes(ready, scope);
+            }
+            UiNode::WhenCommand {
+                source,
+                idle,
+                running,
+                succeeded,
+                failed,
+                ..
+            } => {
+                *source = resolve_name(source, scope);
+                resolve_ui_scopes(idle, scope);
+                resolve_ui_scopes(running, scope);
+                resolve_ui_scopes(succeeded, scope);
+                resolve_ui_scopes(failed, scope);
+            }
+            UiNode::WhenValue { expr, arms } => {
+                resolve_chunk_scopes(expr, scope);
+                for (_, body) in arms {
+                    resolve_ui_scopes(body, scope);
+                }
             }
             UiNode::WhenTarget { arms } => {
                 for (_, body) in arms {
                     resolve_ui_scopes(body, scope);
                 }
             }
-            UiNode::For { body, .. } => resolve_ui_scopes(body, scope),
-            UiNode::If {
-                then_branch,
-                else_branch,
+            UiNode::Let { value, body, .. } => {
+                resolve_chunk_scopes(value, scope);
+                resolve_ui_scopes(body, scope);
+            }
+            UiNode::For {
+                list_expr,
+                key_expr,
+                body,
                 ..
             } => {
+                resolve_chunk_scopes(list_expr, scope);
+                if let Some(k) = key_expr {
+                    resolve_chunk_scopes(k, scope);
+                }
+                resolve_ui_scopes(body, scope);
+            }
+            UiNode::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                resolve_chunk_scopes(cond, scope);
                 resolve_ui_scopes(then_branch, scope);
                 resolve_ui_scopes(else_branch, scope);
             }
-            UiNode::ComponentRef { name, children, .. } => {
+            UiNode::ComponentRef {
+                name,
+                props,
+                events,
+                children,
+            } => {
                 *name = resolve_name(name, scope);
+                for (_, p) in props {
+                    resolve_chunk_scopes(p, scope);
+                }
+                for ev in events {
+                    resolve_chunk_scopes(&mut ev.handler, scope);
+                }
                 resolve_ui_scopes(children, scope);
             }
+            UiNode::HostListener { events } => {
+                for ev in events {
+                    resolve_chunk_scopes(&mut ev.handler, scope);
+                }
+            }
+            UiNode::SlotFill { children, .. } => resolve_ui_scopes(children, scope),
             _ => {}
         }
     }
@@ -515,6 +657,10 @@ impl<'a> Parser<'a> {
         let mut uses = Vec::new();
         let mut targets = Vec::new();
         let mut schemas = Vec::new();
+        let mut enums = Vec::new();
+        let mut functions = Vec::new();
+        let mut widgets = Vec::new();
+        let mut ports = Vec::new();
         let mut sources = Vec::new();
         let mut components = Vec::new();
         let mut sub_modules = Vec::new();
@@ -543,6 +689,10 @@ impl<'a> Parser<'a> {
                 }
                 "target" => targets.push(self.parse_target_def()?),
                 "schema" => schemas.push(self.parse_schema()?),
+                "enum" => enums.push(self.parse_enum()?),
+                "fun" => functions.push(self.parse_fun_def()?),
+                "widget" => widgets.push(self.parse_widget_def()?),
+                "port" => ports.push(self.parse_port_def()?),
                 "source" => sources.push(self.parse_source()?),
                 "component" => components.push(self.parse_component()?),
                 other => return self.err(format!("unexpected top-level keyword '{}'", other)),
@@ -560,12 +710,172 @@ impl<'a> Parser<'a> {
             uses,
             targets,
             schemas,
+            enums,
+            functions,
+            widgets,
+            ports,
             sources,
             components,
             entry_hint,
         }];
         out.extend(sub_modules);
         Ok(out)
+    }
+
+    fn parse_enum(&mut self) -> Result<EnumDef, CompileError> {
+        let name = self.parse_ident()?;
+        self.expect_str("{")?;
+        let mut variants = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.consume_str("}") {
+                break;
+            }
+            variants.push(self.parse_ident()?);
+            let _ = self.consume_str(",");
+            let _ = self.consume_str(";");
+        }
+        Ok(EnumDef { name, variants })
+    }
+
+    fn parse_fun_def(&mut self) -> Result<FunDef, CompileError> {
+        let name = self.parse_ident()?;
+        let params = if self.peek_ws_char() == Some('(') {
+            self.parse_param_list()?
+        } else {
+            Vec::new()
+        };
+        let return_ty = if self.consume_str(":") {
+            self.parse_type_expr()?
+        } else {
+            "Any".to_string()
+        };
+        self.expect_str("{")?;
+        let body = self.parse_block_chunk()?;
+        self.expect_str("}")?;
+        Ok(FunDef {
+            name,
+            params,
+            return_ty,
+            body,
+        })
+    }
+
+    fn parse_event_decl(&mut self) -> Result<EventDecl, CompileError> {
+        let name = self.parse_ident()?;
+        let params = if self.peek_ws_char() == Some('(') {
+            self.parse_param_list()?
+        } else {
+            Vec::new()
+        };
+        let _ = self.consume_str(";");
+        Ok(EventDecl { name, params })
+    }
+
+    fn parse_widget_def(&mut self) -> Result<WidgetDef, CompileError> {
+        let name = self.parse_ident()?;
+        self.expect_str("{")?;
+        let mut properties = Vec::new();
+        let mut events = Vec::new();
+        let mut fallback = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.consume_str("}") {
+                break;
+            }
+            let kw = self.parse_ident()?;
+            match kw.as_str() {
+                "property" => properties.push(self.parse_state_decl()?),
+                "event" => events.push(self.parse_event_decl()?),
+                "fallback" => {
+                    self.expect_str("{")?;
+                    fallback = self.parse_ui_nodes_until("}")?;
+                    self.expect_str("}")?;
+                }
+                other => return self.err(format!("unexpected item '{}' in widget {}", other, name)),
+            }
+        }
+        Ok(WidgetDef {
+            name,
+            properties,
+            events,
+            fallback,
+        })
+    }
+
+    fn parse_port_def(&mut self) -> Result<PortDef, CompileError> {
+        let name = self.parse_ident()?;
+        self.expect_str("{")?;
+        let mut port = PortDef {
+            name,
+            form: "desktop".into(),
+            ..Default::default()
+        };
+        loop {
+            self.skip_ws();
+            if self.consume_str("}") {
+                break;
+            }
+            let kw = self.parse_ident()?;
+            match kw.as_str() {
+                "form" => {
+                    self.expect_str(":")?;
+                    port.form = self.parse_ident()?;
+                    let _ = self.consume_str(";");
+                }
+                "capabilities" => {
+                    self.expect_str(":")?;
+                    self.expect_str("[")?;
+                    loop {
+                        self.skip_ws();
+                        if self.consume_str("]") {
+                            break;
+                        }
+                        port.capabilities.push(self.parse_ident()?);
+                        let _ = self.consume_str(",");
+                    }
+                    let _ = self.consume_str(";");
+                }
+                "provides" => {
+                    let group = self.parse_ident()?;
+                    self.expect_str("{")?;
+                    let mut items = BTreeSet::new();
+                    loop {
+                        self.skip_ws();
+                        if self.consume_str("}") {
+                            break;
+                        }
+                        items.insert(self.parse_ident()?);
+                        let _ = self.consume_str(",");
+                        let _ = self.consume_str(";");
+                    }
+                    match group.as_str() {
+                        "primitives" => port.primitives.extend(items),
+                        "widgets" => port.widgets.extend(items),
+                        "styles" => port.styles.extend(items),
+                        "events" => port.events.extend(items),
+                        other => return self.err(format!("unknown provides group '{}' in port", other)),
+                    }
+                }
+                "normalizes" => {
+                    self.expect_str("{")?;
+                    loop {
+                        self.skip_ws();
+                        if self.consume_str("}") {
+                            break;
+                        }
+                        let from = self.parse_ident()?;
+                        self.expect_str("=>")?;
+                        let to = self.parse_ident()?;
+                        port.normalizes.insert(from, to);
+                        let _ = self.consume_str(",");
+                        let _ = self.consume_str(";");
+                    }
+                }
+                other => return self.err(format!("unexpected item '{}' in port {}", other, port.name)),
+            }
+        }
+        Ok(port)
     }
 
     fn parse_use_decl(&mut self) -> Result<UseTree, CompileError> {
@@ -838,6 +1148,8 @@ impl<'a> Parser<'a> {
         self.expect_str("{")?;
         let mut properties = Vec::new();
         let mut states = Vec::new();
+        let mut events = Vec::new();
+        let mut functions = Vec::new();
         let mut styles = Vec::new();
         let mut render = Vec::new();
 
@@ -856,22 +1168,29 @@ impl<'a> Parser<'a> {
                     let decl = self.parse_state_decl()?;
                     states.push(decl);
                 }
+                "event" => {
+                    events.push(self.parse_event_decl()?);
+                }
                 "style" => {
                     let style = self.parse_style(&name)?;
                     styles.push(style);
                 }
                 "fun" => {
+                    let save = (self.pos, self.line, self.col);
                     let fname = self.parse_ident()?;
-                    if fname != "render" {
-                        return self.err(format!("only 'fun render' is supported in v0.1, got '{}'", fname));
+                    if fname == "render" {
+                        if self.consume_str("(") {
+                            self.expect_str(")")?;
+                        }
+                        self.expect_str("{")?;
+                        render = self.parse_ui_nodes_until("}")?;
+                        self.expect_str("}")?;
+                    } else {
+                        self.pos = save.0;
+                        self.line = save.1;
+                        self.col = save.2;
+                        functions.push(self.parse_fun_def()?);
                     }
-                    // Optional ()
-                    if self.consume_str("(") {
-                        self.expect_str(")")?;
-                    }
-                    self.expect_str("{")?;
-                    render = self.parse_ui_nodes_until("}")?;
-                    self.expect_str("}")?;
                 }
                 other => return self.err(format!("unexpected member '{}' in component {}", other, name)),
             }
@@ -881,6 +1200,8 @@ impl<'a> Parser<'a> {
             name,
             properties,
             states,
+            events,
+            functions,
             styles,
             render,
         })
@@ -914,36 +1235,58 @@ impl<'a> Parser<'a> {
         let class_name = format!("y-{}-{}", comp_name, name);
         let mut props = Vec::new();
         let mut rules = Vec::new();
+        let mut state_rules = Vec::new();
 
         loop {
             self.skip_ws();
             if self.consume_str("}") {
                 break;
             }
-            // Support `when target { pred => { prop: val; ... } ... }` inside style blocks!
+            // Support `when target { ... }` AND `when state { hover => { ... } }` inside style blocks!
             let save = (self.pos, self.line, self.col);
             if let Ok(kw) = self.parse_ident() {
                 if kw == "when" {
                     let subject = self.parse_ident()?;
-                    if subject != "target" {
-                        return self.err(format!("expected 'when target' in style block, got 'when {}'", subject));
-                    }
-                    self.expect_str("{")?;
-                    loop {
-                        self.skip_ws();
-                        if self.consume_str("}") {
-                            break;
-                        }
-                        let predicate = self.parse_target_predicate()?;
-                        self.expect_str("=>")?;
+                    if subject == "target" {
                         self.expect_str("{")?;
-                        let rule_props = self.parse_style_props_until_brace()?;
-                        rules.push(StyleRule {
-                            predicate,
-                            props: rule_props,
-                        });
+                        loop {
+                            self.skip_ws();
+                            if self.consume_str("}") {
+                                break;
+                            }
+                            let predicate = self.parse_target_predicate()?;
+                            self.expect_str("=>")?;
+                            self.expect_str("{")?;
+                            let rule_props = self.parse_style_props_until_brace()?;
+                            rules.push(StyleRule {
+                                predicate,
+                                props: rule_props,
+                            });
+                        }
+                        continue;
+                    } else if subject == "state" {
+                        self.expect_str("{")?;
+                        loop {
+                            self.skip_ws();
+                            if self.consume_str("}") {
+                                break;
+                            }
+                            let st_name = self.parse_ident()?;
+                            self.expect_str("=>")?;
+                            self.expect_str("{")?;
+                            let rule_props = self.parse_style_props_until_brace()?;
+                            state_rules.push(StateStyleRule {
+                                state: st_name,
+                                props: rule_props,
+                            });
+                        }
+                        continue;
+                    } else {
+                        return self.err(format!(
+                            "expected 'when target' or 'when state' in style block, got 'when {}'",
+                            subject
+                        ));
                     }
-                    continue;
                 }
             }
             self.pos = save.0;
@@ -963,6 +1306,7 @@ impl<'a> Parser<'a> {
             params,
             props,
             rules,
+            state_rules,
         })
     }
 
@@ -1087,17 +1431,19 @@ impl<'a> Parser<'a> {
         self.expect_str("<")?;
         let mut tag = self.parse_ident()?;
         let mut style_ref = None;
+        let mut extra_styles = Vec::new();
 
-        // Disambiguate `<components::Hero />` (qualified component path) from `<Column::hero>` (style ref).
+        // Disambiguate `<components::Hero />` (qualified component path) from `<Column::hero::wide>` (multi-style refs).
         while self.peek_str("::") {
             self.advance();
             self.advance();
             let next_seg = self.parse_ident()?;
-            let is_ns_segment = tag
-                .chars()
-                .next()
-                .map(|c| c.is_lowercase())
-                .unwrap_or(false)
+            let is_ns_segment = style_ref.is_none()
+                && tag
+                    .chars()
+                    .next()
+                    .map(|c| c.is_lowercase())
+                    .unwrap_or(false)
                 && (next_seg
                     .chars()
                     .next()
@@ -1123,23 +1469,71 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
-                style_ref = Some(StyleRef {
+                let sref = StyleRef {
                     name: next_seg,
                     args,
-                });
-                break;
+                };
+                if style_ref.is_none() {
+                    style_ref = Some(sref);
+                } else {
+                    extra_styles.push(sref);
+                }
             }
+        }
+
+        // Unified ambient host listeners: `<Host onShortcut("mod+k")={...} onWindowFocus={...} />`
+        if tag == "Host" {
+            let mut host_events = Vec::new();
+            loop {
+                self.skip_ws();
+                if self.consume_str("/>") {
+                    break;
+                }
+                let attr_name = self.parse_ident()?;
+                if !(attr_name.starts_with("on")
+                    && attr_name.len() > 2
+                    && attr_name.chars().nth(2).unwrap().is_uppercase())
+                {
+                    return self.err(format!(
+                        "<Host /> only accepts on<Event> bindings, got '{}'",
+                        attr_name
+                    ));
+                }
+                let kind = attr_name[2..].to_lowercase();
+                let spec = if self.consume_str("(") {
+                    let s = self.parse_raw_string()?;
+                    self.expect_str(")")?;
+                    Some(s)
+                } else {
+                    None
+                };
+                self.expect_str("=")?;
+                self.expect_str("{")?;
+                let (param, handler) = self.parse_event_handler()?;
+                self.expect_str("}")?;
+                host_events.push(HostEventBinding {
+                    kind,
+                    spec,
+                    param,
+                    handler,
+                });
+            }
+            return Ok(UiNode::HostListener {
+                events: host_events,
+            });
         }
 
         let mut attrs = Vec::new();
         let mut events = Vec::new();
         let mut props = Vec::new();
         let last_seg = tag.rsplit("::").next().unwrap_or(&tag);
-        let is_component = last_seg
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false)
+        let is_slot_fill = tag == "Slot";
+        let is_component = !is_slot_fill
+            && last_seg
+                .chars()
+                .next()
+                .map(|c| c.is_uppercase())
+                .unwrap_or(false)
             && !is_portable_primitive(&tag);
 
         loop {
@@ -1151,12 +1545,19 @@ impl<'a> Parser<'a> {
             self.expect_str("=")?;
             self.skip_ws();
 
-            if attr_name.starts_with("on") && attr_name.len() > 2 && attr_name.chars().nth(2).unwrap().is_uppercase() {
+            if attr_name.starts_with("on")
+                && attr_name.len() > 2
+                && attr_name.chars().nth(2).unwrap().is_uppercase()
+            {
                 let event = attr_name[2..].to_lowercase();
                 self.expect_str("{")?;
                 let (param, handler) = self.parse_event_handler()?;
                 self.expect_str("}")?;
-                events.push(EventBinding { event, param, handler });
+                events.push(EventBinding {
+                    event,
+                    param,
+                    handler,
+                });
             } else {
                 let value = if self.peek_str("\"") {
                     self.parse_string_expr_chunk()?
@@ -1165,30 +1566,62 @@ impl<'a> Parser<'a> {
                     self.expect_str("}")?;
                     chunk
                 } else {
-                    return self.err(format!("expected string or {{expr}} for attribute '{}'", attr_name));
+                    return self.err(format!(
+                        "expected string or {{expr}} for attribute '{}'",
+                        attr_name
+                    ));
                 };
                 if is_component {
                     props.push((attr_name, value));
                 } else {
-                    attrs.push(AttrBinding { name: attr_name, value });
+                    attrs.push(AttrBinding {
+                        name: attr_name,
+                        value,
+                    });
                 }
             }
         }
 
+        let extract_slot_name = |attrs: &[AttrBinding]| -> Option<String> {
+            attrs.iter().find(|a| a.name == "name").and_then(|a| {
+                if let Some(Op::PushConst(Value::String(s))) = a.value.ops.first() {
+                    Some(s.clone())
+                } else {
+                    None
+                }
+            })
+        };
+
         if self.consume_str("/>") {
             if tag == "slot" {
-                return Ok(UiNode::Slot);
+                return Ok(UiNode::Slot {
+                    name: extract_slot_name(&attrs),
+                });
+            }
+            if is_slot_fill {
+                let sname = extract_slot_name(&attrs)
+                    .ok_or_else(|| CompileError {
+                        message: "<Slot> requires a string name attribute".into(),
+                        line: self.line,
+                        col: self.col,
+                    })?;
+                return Ok(UiNode::SlotFill {
+                    name: sname,
+                    children: Vec::new(),
+                });
             }
             if is_component {
                 return Ok(UiNode::ComponentRef {
                     name: tag,
                     props,
+                    events,
                     children: Vec::new(),
                 });
             }
             return Ok(UiNode::Element {
                 tag,
                 style_ref,
+                extra_styles,
                 attrs,
                 events,
                 children: Vec::new(),
@@ -1202,17 +1635,32 @@ impl<'a> Parser<'a> {
         self.expect_str(">")?;
 
         if tag == "slot" {
-            Ok(UiNode::Slot)
+            Ok(UiNode::Slot {
+                name: extract_slot_name(&attrs),
+            })
+        } else if is_slot_fill {
+            let sname = extract_slot_name(&attrs)
+                .ok_or_else(|| CompileError {
+                    message: "<Slot> requires a string name attribute".into(),
+                    line: self.line,
+                    col: self.col,
+                })?;
+            Ok(UiNode::SlotFill {
+                name: sname,
+                children,
+            })
         } else if is_component {
             Ok(UiNode::ComponentRef {
                 name: tag,
                 props,
+                events,
                 children,
             })
         } else {
             Ok(UiNode::Element {
                 tag,
                 style_ref,
+                extra_styles,
                 attrs,
                 events,
                 children,
@@ -1222,31 +1670,108 @@ impl<'a> Parser<'a> {
 
     fn parse_event_handler(&mut self) -> Result<(Option<String>, Chunk), CompileError> {
         self.skip_ws();
-        // Check for arrow lambda `v => expr`
+        // Check for arrow lambda `v => body`
         let save = (self.pos, self.line, self.col);
         if let Ok(ident) = self.parse_ident() {
             if self.consume_str("=>") {
-                let chunk = self.parse_handler_body()?;
+                let chunk = if self.consume_str("{") {
+                    let c = self.parse_block_chunk()?;
+                    self.expect_str("}")?;
+                    c
+                } else {
+                    self.parse_block_chunk()?
+                };
                 return Ok((Some(ident), chunk));
             }
         }
         self.pos = save.0;
         self.line = save.1;
         self.col = save.2;
-        let chunk = self.parse_handler_body()?;
+        let chunk = self.parse_block_chunk()?;
         Ok((None, chunk))
     }
 
-    fn parse_handler_body(&mut self) -> Result<Chunk, CompileError> {
+    /// Parses one or more statements separated by `;` (for pure `fun` bodies and multi-statement event handlers).
+    fn parse_block_chunk(&mut self) -> Result<Chunk, CompileError> {
+        let mut combined = Chunk::default();
+        let mut stmt_count = 0usize;
+        loop {
+            self.skip_ws();
+            if self.is_eof() || self.peek_str("}") {
+                break;
+            }
+            if stmt_count > 0 {
+                // Pop previous statement's unused value (unless it was StoreState/StoreLocal/EmitEvent)
+                if !matches!(
+                    combined.ops.last(),
+                    Some(Op::StoreState(_)) | Some(Op::StoreLocal(_)) | Some(Op::EmitEvent { .. })
+                ) {
+                    combined.ops.push(Op::Pop);
+                }
+            }
+            let mut stmt = self.parse_single_statement()?;
+            let offset = combined.ops.len();
+            for op in &mut stmt.ops {
+                match op {
+                    Op::Jump(t) | Op::JumpIfFalse(t) => *t += offset,
+                    _ => {}
+                }
+            }
+            combined.ops.append(&mut stmt.ops);
+            stmt_count += 1;
+            let _ = self.consume_str(";");
+        }
+        Ok(combined)
+    }
+
+    fn parse_single_statement(&mut self) -> Result<Chunk, CompileError> {
         self.skip_ws();
-        // Check for state assignment: `ident = expr`
         let save = (self.pos, self.line, self.col);
-        if let Ok(target) = self.parse_ident() {
+        if let Ok(kw) = self.parse_ident() {
+            if kw == "let" {
+                let var_name = self.parse_ident()?;
+                self.expect_str("=")?;
+                let mut chunk = self.parse_expr_chunk()?;
+                chunk.ops.push(Op::StoreLocal(var_name));
+                return Ok(chunk);
+            }
+            if kw == "emit" {
+                let ev_name = self.parse_ident()?;
+                let mut chunk = Chunk::default();
+                let mut arg_count = 0usize;
+                if self.consume_str("(") {
+                    loop {
+                        self.skip_ws();
+                        if self.consume_str(")") {
+                            break;
+                        }
+                        let mut arg = self.parse_expr_chunk()?;
+                        let offset = chunk.ops.len();
+                        for op in &mut arg.ops {
+                            match op {
+                                Op::Jump(t) | Op::JumpIfFalse(t) => *t += offset,
+                                _ => {}
+                            }
+                        }
+                        chunk.ops.append(&mut arg.ops);
+                        arg_count += 1;
+                        if !self.consume_str(",") {
+                            self.expect_str(")")?;
+                            break;
+                        }
+                    }
+                }
+                chunk.ops.push(Op::EmitEvent {
+                    event: ev_name.to_lowercase(),
+                    arg_count,
+                });
+                return Ok(chunk);
+            }
             self.skip_ws();
             if self.peek_str("=") && !self.peek_str("==") {
                 self.advance();
                 let mut chunk = self.parse_expr_chunk()?;
-                chunk.ops.push(Op::StoreState(target));
+                chunk.ops.push(Op::StoreState(kw));
                 return Ok(chunk);
             }
         }
@@ -1260,7 +1785,7 @@ impl<'a> Parser<'a> {
         self.expect_str("{")?;
         self.skip_ws();
 
-        // Lookahead for keywords: when, for, if
+        // Lookahead for keywords: when, for, if, let
         let save = (self.pos, self.line, self.col);
         if let Ok(kw) = self.parse_ident() {
             match kw.as_str() {
@@ -1279,6 +1804,15 @@ impl<'a> Parser<'a> {
                     self.expect_str("}")?;
                     return Ok(node);
                 }
+                "let" => {
+                    let name = self.parse_ident()?;
+                    self.expect_str("=")?;
+                    let value = self.parse_expr_chunk()?;
+                    let _ = self.consume_str(";");
+                    let body = self.parse_ui_nodes_until("}")?;
+                    self.expect_str("}")?;
+                    return Ok(UiNode::Let { name, value, body });
+                }
                 _ => {}
             }
         }
@@ -1292,29 +1826,148 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_when(&mut self) -> Result<UiNode, CompileError> {
-        let first = self.parse_ident()?;
-        if first == "target" {
-            self.expect_str("{")?;
-            let mut arms = Vec::new();
-            loop {
-                self.skip_ws();
-                if self.consume_str("}") {
-                    break;
+        let save_all = (self.pos, self.line, self.col);
+        if let Ok(first) = self.parse_ident() {
+            if first == "target" {
+                self.expect_str("{")?;
+                let mut arms = Vec::new();
+                loop {
+                    self.skip_ws();
+                    if self.consume_str("}") {
+                        break;
+                    }
+                    let pred = self.parse_target_predicate()?;
+                    self.expect_str("=>")?;
+                    let body_node = self.parse_ui_node()?;
+                    arms.push((pred, vec![body_node]));
                 }
-                let pred = self.parse_target_predicate()?;
-                self.expect_str("=>")?;
-                let body_node = self.parse_ui_node()?;
-                arms.push((pred, vec![body_node]));
+                return Ok(UiNode::WhenTarget { arms });
             }
-            return Ok(UiNode::WhenTarget { arms });
+
+            // Check for `Source.query(args...).window(N) { ... }` or `Source.command { ... }`
+            if first
+                .chars()
+                .next()
+                .map(|c| c.is_uppercase())
+                .unwrap_or(false)
+                && self.consume_str(".")
+            {
+                let member = self.parse_ident()?;
+                self.skip_ws();
+                if self.peek_str("(") {
+                    let args = self.parse_named_args()?;
+                    let stream_ops = self.parse_stream_combinators()?;
+                    self.expect_str("{")?;
+                    return self.parse_when_query_arms(first, member, args, stream_ops);
+                } else if self.peek_str("{") {
+                    self.expect_str("{")?;
+                    return self.parse_when_command_arms(first, member);
+                }
+            }
         }
 
-        let source = first;
-        self.expect_str(".")?;
-        let query = self.parse_ident()?;
-        let args = self.parse_named_args()?;
+        // General value / enum `when expr { Pattern => <Node> ... }`
+        self.pos = save_all.0;
+        self.line = save_all.1;
+        self.col = save_all.2;
+        let expr = self.parse_expr_chunk()?;
         self.expect_str("{")?;
+        let mut arms = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.consume_str("}") {
+                break;
+            }
+            let pat = self.parse_value_pattern()?;
+            self.expect_str("=>")?;
+            let body_node = self.parse_ui_node()?;
+            arms.push((pat, vec![body_node]));
+        }
+        Ok(UiNode::WhenValue { expr, arms })
+    }
 
+    fn parse_value_pattern(&mut self) -> Result<ValuePattern, CompileError> {
+        self.skip_ws();
+        if self.consume_str("_") {
+            return Ok(ValuePattern::Wildcard);
+        }
+        if self.peek_str("\"") {
+            return Ok(ValuePattern::Literal(Value::String(self.parse_raw_string()?)));
+        }
+        if let Some(c) = self.peek() {
+            if c.is_ascii_digit() || c == '-' {
+                return Ok(ValuePattern::Literal(self.parse_number_literal()?));
+            }
+        }
+        let ident = self.parse_ident()?;
+        match ident.as_str() {
+            "true" => Ok(ValuePattern::Literal(Value::Bool(true))),
+            "false" => Ok(ValuePattern::Literal(Value::Bool(false))),
+            "null" => Ok(ValuePattern::Literal(Value::Null)),
+            _ => Ok(ValuePattern::Variant(ident)),
+        }
+    }
+
+    fn parse_stream_combinators(&mut self) -> Result<Vec<StreamOp>, CompileError> {
+        let mut ops = Vec::new();
+        while self.consume_str(".") {
+            let method = self.parse_ident()?;
+            self.expect_str("(")?;
+            match method.as_str() {
+                "latest" => {
+                    self.expect_str(")")?;
+                    ops.push(StreamOp::Latest);
+                }
+                "collect" => {
+                    self.expect_str(")")?;
+                    ops.push(StreamOp::Collect);
+                }
+                "window" => {
+                    let n = self.parse_u32_px()? as usize;
+                    self.expect_str(")")?;
+                    ops.push(StreamOp::Window(n.max(1)));
+                }
+                "keyed" => {
+                    let key_field = self.parse_raw_string()?;
+                    self.expect_str(")")?;
+                    ops.push(StreamOp::Keyed(key_field));
+                }
+                "fold" => {
+                    let init = self.parse_expr_chunk()?;
+                    self.expect_str(",")?;
+                    self.expect_str("(")?;
+                    let acc_var = self.parse_ident()?;
+                    self.expect_str(",")?;
+                    let item_var = self.parse_ident()?;
+                    self.expect_str(")")?;
+                    self.expect_str("=>")?;
+                    let reducer = self.parse_expr_chunk()?;
+                    self.expect_str(")")?;
+                    ops.push(StreamOp::Fold {
+                        init,
+                        acc_var,
+                        item_var,
+                        reducer,
+                    });
+                }
+                other => {
+                    return self.err(format!(
+                        "unknown stream combinator '.{}()' (expected latest, collect, window, keyed, fold)",
+                        other
+                    ))
+                }
+            }
+        }
+        Ok(ops)
+    }
+
+    fn parse_when_query_arms(
+        &mut self,
+        source: String,
+        query: String,
+        args: Vec<(String, Chunk)>,
+        stream_ops: Vec<StreamOp>,
+    ) -> Result<UiNode, CompileError> {
         let mut pending = Vec::new();
         let mut failed_var = None;
         let mut failed = Vec::new();
@@ -1360,6 +2013,7 @@ impl<'a> Parser<'a> {
             source,
             query,
             args,
+            stream_ops,
             pending,
             failed_var,
             failed,
@@ -1367,6 +2021,60 @@ impl<'a> Parser<'a> {
             stale,
             ready_var,
             ready,
+        })
+    }
+
+    fn parse_when_command_arms(
+        &mut self,
+        source: String,
+        command: String,
+    ) -> Result<UiNode, CompileError> {
+        let mut idle = Vec::new();
+        let mut running = Vec::new();
+        let mut succeeded_var = None;
+        let mut succeeded = Vec::new();
+        let mut failed_var = None;
+        let mut failed = Vec::new();
+
+        loop {
+            self.skip_ws();
+            if self.consume_str("}") {
+                break;
+            }
+            let arm = self.parse_ident()?;
+            let binding = if self.consume_str("(") {
+                let v = self.parse_ident()?;
+                self.expect_str(")")?;
+                Some(v)
+            } else {
+                None
+            };
+            self.expect_str("=>")?;
+            let body_node = self.parse_ui_node()?;
+            match arm.as_str() {
+                "Idle" => idle = vec![body_node],
+                "Running" => running = vec![body_node],
+                "Succeeded" => {
+                    succeeded_var = binding;
+                    succeeded = vec![body_node];
+                }
+                "Failed" => {
+                    failed_var = binding;
+                    failed = vec![body_node];
+                }
+                other => return self.err(format!("unknown command when branch '{}'", other)),
+            }
+        }
+
+        Ok(UiNode::WhenCommand {
+            source,
+            command,
+            idle,
+            running,
+            succeeded_var,
+            succeeded,
+            failed_var,
+            failed,
         })
     }
 
@@ -1504,13 +2212,13 @@ impl<'a> Parser<'a> {
     }
 
     fn compile_eq(&mut self, chunk: &mut Chunk) -> Result<(), CompileError> {
-        self.compile_add(chunk)?;
+        self.compile_cmp(chunk)?;
         loop {
             if self.consume_str("==") {
-                self.compile_add(chunk)?;
+                self.compile_cmp(chunk)?;
                 chunk.ops.push(Op::Eq);
             } else if self.consume_str("!=") {
-                self.compile_add(chunk)?;
+                self.compile_cmp(chunk)?;
                 chunk.ops.push(Op::Neq);
             } else {
                 break;
@@ -1519,15 +2227,56 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    fn compile_cmp(&mut self, chunk: &mut Chunk) -> Result<(), CompileError> {
+        self.compile_add(chunk)?;
+        loop {
+            if self.consume_str("<=") {
+                self.compile_add(chunk)?;
+                chunk.ops.push(Op::Lte);
+            } else if self.consume_str(">=") {
+                self.compile_add(chunk)?;
+                chunk.ops.push(Op::Gte);
+            } else if self.consume_str("<") {
+                self.compile_add(chunk)?;
+                chunk.ops.push(Op::Lt);
+            } else if self.consume_str(">") {
+                self.compile_add(chunk)?;
+                chunk.ops.push(Op::Gt);
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn compile_add(&mut self, chunk: &mut Chunk) -> Result<(), CompileError> {
-        self.compile_unary(chunk)?;
+        self.compile_mul(chunk)?;
         loop {
             if self.consume_str("+") {
-                self.compile_unary(chunk)?;
+                self.compile_mul(chunk)?;
                 chunk.ops.push(Op::Add);
             } else if self.consume_str("-") {
-                self.compile_unary(chunk)?;
+                self.compile_mul(chunk)?;
                 chunk.ops.push(Op::Sub);
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_mul(&mut self, chunk: &mut Chunk) -> Result<(), CompileError> {
+        self.compile_unary(chunk)?;
+        loop {
+            if self.consume_str("*") {
+                self.compile_unary(chunk)?;
+                chunk.ops.push(Op::Mul);
+            } else if self.consume_str("/") {
+                self.compile_unary(chunk)?;
+                chunk.ops.push(Op::Div);
+            } else if self.consume_str("%") {
+                self.compile_unary(chunk)?;
+                chunk.ops.push(Op::Mod);
             } else {
                 break;
             }
@@ -1540,6 +2289,10 @@ impl<'a> Parser<'a> {
             self.compile_unary(chunk)?;
             chunk.ops.push(Op::Not);
             Ok(())
+        } else if self.consume_str("-") {
+            self.compile_unary(chunk)?;
+            chunk.ops.push(Op::Neg);
+            Ok(())
         } else {
             self.compile_postfix(chunk)
         }
@@ -1547,10 +2300,28 @@ impl<'a> Parser<'a> {
 
     fn compile_postfix(&mut self, chunk: &mut Chunk) -> Result<(), CompileError> {
         self.skip_ws();
-        // Check for Source.command(arg: val)
+        // Check for Route.path / Route.params.<k> or Source.command(arg: val) { ok(...) => ... err(...) => ... }
         let save = (self.pos, self.line, self.col);
         if let Ok(first) = self.parse_ident() {
-            if first.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) && self.peek_str(".") {
+            if first == "Route" && self.peek_str(".") {
+                self.advance();
+                let member = self.parse_ident()?;
+                if member == "path" {
+                    chunk.ops.push(Op::LoadRoutePath);
+                    return Ok(());
+                } else if member == "params" && self.consume_str(".") {
+                    let pname = self.parse_ident()?;
+                    chunk.ops.push(Op::LoadRouteParam(pname));
+                    return Ok(());
+                }
+            }
+            if first
+                .chars()
+                .next()
+                .map(|c| c.is_uppercase())
+                .unwrap_or(false)
+                && self.peek_str(".")
+            {
                 self.advance();
                 let cmd = self.parse_ident()?;
                 if self.peek_ws_char() == Some('(') {
@@ -1558,12 +2329,88 @@ impl<'a> Parser<'a> {
                     let mut arg_names = Vec::with_capacity(args.len());
                     for (name, mut arg_chunk) in args {
                         arg_names.push(name);
+                        let offset = chunk.ops.len();
+                        for op in &mut arg_chunk.ops {
+                            match op {
+                                Op::Jump(t) | Op::JumpIfFalse(t) => *t += offset,
+                                _ => {}
+                            }
+                        }
                         chunk.ops.append(&mut arg_chunk.ops);
+                    }
+                    // Optional inline `{ ok(v) => { ... } err(e) => { ... } }` completion handlers
+                    let mut ok_var = None;
+                    let mut ok_chunk = None;
+                    let mut err_var = None;
+                    let mut err_chunk = None;
+                    if self.peek_ws_char() == Some('{') {
+                        let save_blk = (self.pos, self.line, self.col);
+                        self.expect_str("{")?;
+                        let save_kw = (self.pos, self.line, self.col);
+                        if let Ok(first_kw) = self.parse_ident() {
+                            if first_kw == "ok" || first_kw == "err" {
+                                self.pos = save_kw.0;
+                                self.line = save_kw.1;
+                                self.col = save_kw.2;
+                                loop {
+                                    self.skip_ws();
+                                    if self.consume_str("}") {
+                                        break;
+                                    }
+                                    let arm = self.parse_ident()?;
+                                    let bind = if self.consume_str("(") {
+                                        let v = self.parse_ident()?;
+                                        self.expect_str(")")?;
+                                        Some(v)
+                                    } else {
+                                        None
+                                    };
+                                    self.expect_str("=>")?;
+                                    let body = if self.consume_str("{") {
+                                        let c = self.parse_block_chunk()?;
+                                        self.expect_str("}")?;
+                                        c
+                                    } else {
+                                        self.parse_single_statement()?
+                                    };
+                                    let _ = self.consume_str(",");
+                                    let _ = self.consume_str(";");
+                                    match arm.as_str() {
+                                        "ok" => {
+                                            ok_var = bind;
+                                            ok_chunk = Some(body);
+                                        }
+                                        "err" => {
+                                            err_var = bind;
+                                            err_chunk = Some(body);
+                                        }
+                                        other => {
+                                            return self.err(format!(
+                                                "expected 'ok' or 'err' in command handler, got '{}'",
+                                                other
+                                            ))
+                                        }
+                                    }
+                                }
+                            } else {
+                                self.pos = save_blk.0;
+                                self.line = save_blk.1;
+                                self.col = save_blk.2;
+                            }
+                        } else {
+                            self.pos = save_blk.0;
+                            self.line = save_blk.1;
+                            self.col = save_blk.2;
+                        }
                     }
                     chunk.ops.push(Op::InvokeCommand {
                         source: first,
                         command: cmd,
                         arg_names,
+                        ok_var,
+                        ok_chunk,
+                        err_var,
+                        err_chunk,
                     });
                     return Ok(());
                 }
@@ -1574,9 +2421,38 @@ impl<'a> Parser<'a> {
         self.col = save.2;
 
         self.compile_primary(chunk)?;
-        while self.consume_str(".") {
-            let field = self.parse_ident()?;
-            chunk.ops.push(Op::GetField(field));
+        loop {
+            if self.consume_str(".") {
+                let member = self.parse_ident()?;
+                if self.peek_ws_char() == Some('(') {
+                    self.expect_str("(")?;
+                    let mut arg_count = 0usize;
+                    loop {
+                        self.skip_ws();
+                        if self.consume_str(")") {
+                            break;
+                        }
+                        self.compile_ternary(chunk)?;
+                        arg_count += 1;
+                        if !self.consume_str(",") {
+                            self.expect_str(")")?;
+                            break;
+                        }
+                    }
+                    chunk.ops.push(Op::CallMethod {
+                        name: member,
+                        arg_count,
+                    });
+                } else {
+                    chunk.ops.push(Op::GetField(member));
+                }
+            } else if self.consume_str("[") {
+                self.compile_ternary(chunk)?;
+                self.expect_str("]")?;
+                chunk.ops.push(Op::Index);
+            } else {
+                break;
+            }
         }
         Ok(())
     }
@@ -1588,8 +2464,32 @@ impl<'a> Parser<'a> {
             self.expect_str(")")?;
             return Ok(());
         }
+        if self.consume_str("[") {
+            let mut count = 0usize;
+            loop {
+                self.skip_ws();
+                if self.consume_str("]") {
+                    break;
+                }
+                self.compile_ternary(chunk)?;
+                count += 1;
+                if !self.consume_str(",") {
+                    self.expect_str("]")?;
+                    break;
+                }
+            }
+            chunk.ops.push(Op::MakeList(count));
+            return Ok(());
+        }
         if self.peek_str("\"") {
             let mut str_chunk = self.parse_string_expr_chunk()?;
+            let offset = chunk.ops.len();
+            for op in &mut str_chunk.ops {
+                match op {
+                    Op::Jump(t) | Op::JumpIfFalse(t) => *t += offset,
+                    _ => {}
+                }
+            }
             chunk.ops.append(&mut str_chunk.ops);
             return Ok(());
         }
@@ -1605,7 +2505,30 @@ impl<'a> Parser<'a> {
             "true" => chunk.ops.push(Op::PushConst(Value::Bool(true))),
             "false" => chunk.ops.push(Op::PushConst(Value::Bool(false))),
             "null" => chunk.ops.push(Op::PushConst(Value::Null)),
-            _ => chunk.ops.push(Op::LoadVar(ident)),
+            _ => {
+                if self.peek_ws_char() == Some('(') {
+                    self.expect_str("(")?;
+                    let mut arg_count = 0usize;
+                    loop {
+                        self.skip_ws();
+                        if self.consume_str(")") {
+                            break;
+                        }
+                        self.compile_ternary(chunk)?;
+                        arg_count += 1;
+                        if !self.consume_str(",") {
+                            self.expect_str(")")?;
+                            break;
+                        }
+                    }
+                    chunk.ops.push(Op::CallFun {
+                        name: ident,
+                        arg_count,
+                    });
+                } else {
+                    chunk.ops.push(Op::LoadVar(ident));
+                }
+            }
         }
         Ok(())
     }

@@ -1,13 +1,28 @@
 use crate::value::Value;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub const BUNDLE_VERSION: u16 = 5;
+pub const BUNDLE_VERSION: u16 = 6;
 
 /// Built-in portable UI primitive names (rendered natively by each Output Driver).
 pub const PORTABLE_PRIMITIVES: &[&str] = &[
-    "Box", "Column", "Row", "Heading", "Text", "Span", "Code", "Link", "Button", "Input", "Form",
-    "List", "Item",
+    "Box",
+    "Column",
+    "Row",
+    "Heading",
+    "Text",
+    "Span",
+    "Code",
+    "Link",
+    "Button",
+    "Input",
+    "Form",
+    "List",
+    "Item",
+    "Layer",
+    "Host",
+    "ScrollView",
+    "VirtualList",
 ];
 
 pub fn is_portable_primitive(tag: &str) -> bool {
@@ -30,6 +45,14 @@ pub struct Bundle {
     pub targets: Vec<TargetDef>,
     pub requires: BundleRequires,
     pub schemas: Vec<SchemaDef>,
+    #[serde(default)]
+    pub enums: Vec<EnumDef>,
+    #[serde(default)]
+    pub functions: Vec<FunDef>,
+    #[serde(default)]
+    pub widgets: Vec<WidgetDef>,
+    #[serde(default)]
+    pub ports: Vec<PortDef>,
     pub sources: Vec<SourceDef>,
     pub components: Vec<ComponentDef>,
 }
@@ -45,6 +68,20 @@ impl Bundle {
 
     pub fn get_component(&self, name: &str) -> Option<&ComponentDef> {
         self.components.iter().find(|c| c.name == name)
+    }
+
+    pub fn get_widget(&self, name: &str) -> Option<&WidgetDef> {
+        self.widgets.iter().find(|w| w.name == name)
+    }
+
+    pub fn get_function(&self, name: &str) -> Option<&FunDef> {
+        self.functions.iter().find(|f| f.name == name)
+    }
+
+    pub fn get_port(&self, name: &str) -> Option<&PortDef> {
+        self.ports
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
     }
 
     pub fn find_style(&self, class_name: &str) -> Option<&StyleDef> {
@@ -89,6 +126,61 @@ pub struct FieldDef {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnumDef {
+    pub name: String,
+    pub variants: Vec<String>,
+}
+
+/// Pure helper function (guaranteed side-effect free).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunDef {
+    pub name: String,
+    pub params: Vec<ParamDef>,
+    pub return_ty: String,
+    pub body: Chunk,
+}
+
+/// Typed component or widget event declaration: `event select(id: ID)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventDecl {
+    pub name: String,
+    pub params: Vec<ParamDef>,
+}
+
+/// Typed host-provided widget contract (`widget TimeSeriesChart { ... }`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WidgetDef {
+    pub name: String,
+    pub properties: Vec<StateDecl>,
+    pub events: Vec<EventDecl>,
+    pub fallback: Vec<UiNode>,
+}
+
+/// Open-ended output port manifest (`port garnet { ... }` or `.port.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortDef {
+    pub name: String,
+    #[serde(default = "default_port_form")]
+    pub form: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub primitives: BTreeSet<String>,
+    #[serde(default)]
+    pub widgets: BTreeSet<String>,
+    #[serde(default)]
+    pub styles: BTreeSet<String>,
+    #[serde(default)]
+    pub events: BTreeSet<String>,
+    #[serde(default)]
+    pub normalizes: BTreeMap<String, String>,
+}
+
+fn default_port_form() -> String {
+    "desktop".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceDef {
     pub name: String,
     pub queries: Vec<QueryDef>,
@@ -124,6 +216,10 @@ pub struct ComponentDef {
     pub name: String,
     pub properties: Vec<StateDecl>,
     pub states: Vec<StateDecl>,
+    #[serde(default)]
+    pub events: Vec<EventDecl>,
+    #[serde(default)]
+    pub functions: Vec<FunDef>,
     pub styles: Vec<StyleDef>,
     pub render: Vec<UiNode>,
 }
@@ -165,6 +261,13 @@ pub struct StyleRule {
     pub props: Vec<StyleProp>,
 }
 
+/// Interactive state style rule inside a `style` block (`when state { hover => { ... } }`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StateStyleRule {
+    pub state: String,
+    pub props: Vec<StyleProp>,
+}
+
 /// Renderer-agnostic structured style definition.
 /// HTML/CSS lowers this to CSS classes + `@media` + custom properties;
 /// TUI/Native drivers evaluate the structured properties and target rules directly.
@@ -175,6 +278,8 @@ pub struct StyleDef {
     pub params: Vec<ParamDef>,
     pub props: Vec<StyleProp>,
     pub rules: Vec<StyleRule>,
+    #[serde(default)]
+    pub state_rules: Vec<StateStyleRule>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,24 +304,81 @@ pub struct Chunk {
 pub enum Op {
     PushConst(Value),
     LoadVar(String),
+    StoreLocal(String),
     StoreState(String),
     GetField(String),
+    Index,
+    MakeList(usize),
+    MakeMap(usize),
     Add,
     Sub,
+    Mul,
+    Div,
+    Mod,
+    Neg,
     Eq,
     Neq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
     Not,
     And,
     Or,
     Concat(usize),
     JumpIfFalse(usize),
     Jump(usize),
+    CallFun {
+        name: String,
+        arg_count: usize,
+    },
+    CallMethod {
+        name: String,
+        arg_count: usize,
+    },
+    EmitEvent {
+        event: String,
+        arg_count: usize,
+    },
     InvokeCommand {
         source: String,
         command: String,
         arg_names: Vec<String>,
+        #[serde(default)]
+        ok_var: Option<String>,
+        #[serde(default)]
+        ok_chunk: Option<Chunk>,
+        #[serde(default)]
+        err_var: Option<String>,
+        #[serde(default)]
+        err_chunk: Option<Chunk>,
     },
+    LoadRoutePath,
+    LoadRouteParam(String),
     Pop,
+}
+
+/// Consumer-side stream combinator chained onto a `source.stream(...)` call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum StreamOp {
+    Latest,
+    Collect,
+    Window(usize),
+    Keyed(String),
+    Fold {
+        init: Chunk,
+        acc_var: String,
+        item_var: String,
+        reducer: Chunk,
+    },
+}
+
+/// Pattern for general value/enum `when expr { ... }` matching.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ValuePattern {
+    Wildcard,
+    Literal(Value),
+    Variant(String),
 }
 
 /// Compiled UI template tree.
@@ -227,6 +389,8 @@ pub enum UiNode {
     Element {
         tag: String,
         style_ref: Option<StyleRef>,
+        #[serde(default)]
+        extra_styles: Vec<StyleRef>,
         attrs: Vec<AttrBinding>,
         events: Vec<EventBinding>,
         children: Vec<UiNode>,
@@ -235,6 +399,8 @@ pub enum UiNode {
         source: String,
         query: String,
         args: Vec<(String, Chunk)>,
+        #[serde(default)]
+        stream_ops: Vec<StreamOp>,
         pending: Vec<UiNode>,
         failed_var: Option<String>,
         failed: Vec<UiNode>,
@@ -243,8 +409,27 @@ pub enum UiNode {
         ready_var: Option<String>,
         ready: Vec<UiNode>,
     },
+    WhenCommand {
+        source: String,
+        command: String,
+        idle: Vec<UiNode>,
+        running: Vec<UiNode>,
+        succeeded_var: Option<String>,
+        succeeded: Vec<UiNode>,
+        failed_var: Option<String>,
+        failed: Vec<UiNode>,
+    },
+    WhenValue {
+        expr: Chunk,
+        arms: Vec<(ValuePattern, Vec<UiNode>)>,
+    },
     WhenTarget {
         arms: Vec<(TargetPredicate, Vec<UiNode>)>,
+    },
+    Let {
+        name: String,
+        value: Chunk,
+        body: Vec<UiNode>,
     },
     For {
         item_var: String,
@@ -260,10 +445,32 @@ pub enum UiNode {
     ComponentRef {
         name: String,
         props: Vec<(String, Chunk)>,
+        #[serde(default)]
+        events: Vec<EventBinding>,
         children: Vec<UiNode>,
     },
-    /// Renders children passed into a component (`<slot />`).
-    Slot,
+    /// Non-rendering ambient host listener binding (`<Host onShortcut("mod+k")={...} />`).
+    HostListener {
+        events: Vec<HostEventBinding>,
+    },
+    /// Renders children passed into a component (`<slot />` or `<slot name="header" />`).
+    Slot {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Supplies named slot children (`<Slot name="header">...</Slot>`).
+    SlotFill {
+        name: String,
+        children: Vec<UiNode>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostEventBinding {
+    pub kind: String,
+    pub spec: Option<String>,
+    pub param: Option<String>,
+    pub handler: Chunk,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

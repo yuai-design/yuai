@@ -38,6 +38,23 @@ pub fn compile_css(bundle: &Bundle) -> String {
                     }
                 }
             }
+            for srule in &style.state_rules {
+                let pseudo = match srule.state.as_str() {
+                    "hover" => ":hover",
+                    "focus" => ":focus-visible",
+                    "active" => ":active",
+                    "disabled" => ":disabled",
+                    other => {
+                        css.push_str(&format!(".{}:{} {{\n", style.class_name, other));
+                        write_css_props(&srule.props, "  ", &mut css);
+                        css.push_str("}\n");
+                        continue;
+                    }
+                };
+                css.push_str(&format!(".{}{} {{\n", style.class_name, pseudo));
+                write_css_props(&srule.props, "  ", &mut css);
+                css.push_str("}\n");
+            }
         }
     }
     css
@@ -146,6 +163,9 @@ fn map_tag(tag: &str) -> (&str, Option<&'static str>) {
         "Form" => ("form", None),
         "List" => ("ul", None),
         "Item" => ("li", None),
+        "Layer" => ("div", Some("position: fixed; inset: 0; z-index: 1000")),
+        "ScrollView" => ("div", Some("overflow: auto")),
+        "VirtualList" => ("div", Some("overflow: auto")),
         other => (other, None),
     }
 }
@@ -244,8 +264,10 @@ fn render_node_html(node: &RenderedNode, out: &mut String) {
             id,
             tag,
             style_id,
+            extra_style_ids,
             style_props,
             attrs,
+            props: _,
             events,
             children,
         } => {
@@ -257,10 +279,13 @@ fn render_node_html(node: &RenderedNode, out: &mut String) {
                 out.push_str(&format!(" data-y-on=\"{}\"", events.join(",")));
             }
 
-            // Combine style_id class with any explicit class attribute
+            // Combine style_id + extra_style_ids with any explicit class attribute
             let mut class_parts = Vec::new();
             if let Some(sid) = style_id {
                 class_parts.push(sid.as_str());
+            }
+            for extra in extra_style_ids {
+                class_parts.push(extra.as_str());
             }
             if let Some(c) = attrs.get("class") {
                 class_parts.push(c.as_str());
@@ -298,6 +323,7 @@ fn render_node_html(node: &RenderedNode, out: &mut String) {
                     "a11y-label" => "aria-label",
                     "a11y-hint" => "aria-description",
                     "a11y-live" => "aria-live",
+                    "tooltip" => "title",
                     other => other,
                 };
                 out.push(' ');

@@ -41,8 +41,10 @@ fn render_node(bundle: &Bundle, node: &RenderedNode, color: bool) -> Vec<String>
             id,
             tag,
             style_id,
+            extra_style_ids: _,
             style_props,
             attrs,
+            props: _,
             events,
             children,
         } => {

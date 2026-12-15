@@ -42,8 +42,16 @@ pub fn typecheck(bundle: &Bundle) -> Result<(), Vec<TypeError>> {
         }
     }
 
-    // 2. Validate components
+    // 2. Validate top-level pure helper functions (no state mutation or command invocation)
+    for func in &bundle.functions {
+        check_pure_function(&func.name, &func.body, &mut errors);
+    }
+
+    // 3. Validate components and widgets
     for comp in &bundle.components {
+        for func in &comp.functions {
+            check_pure_function(&format!("{}.{}", comp.name, func.name), &func.body, &mut errors);
+        }
         check_ui_nodes(bundle, comp, &comp.render, &mut errors);
     }
 
@@ -64,11 +72,12 @@ fn check_ui_nodes(
         match node {
             UiNode::Element {
                 style_ref,
+                extra_styles,
                 events,
                 children,
                 ..
             } => {
-                if let Some(sref) = style_ref {
+                for sref in style_ref.iter().chain(extra_styles.iter()) {
                     match comp.styles.iter().find(|s| s.name == sref.name) {
                         None => errors.push(TypeError {
                             message: format!(
@@ -144,11 +153,49 @@ fn check_ui_nodes(
                 check_ui_nodes(bundle, comp, stale, errors);
                 check_ui_nodes(bundle, comp, ready, errors);
             }
+            UiNode::WhenCommand {
+                source,
+                command,
+                idle,
+                running,
+                succeeded,
+                failed,
+                ..
+            } => {
+                match bundle.sources.iter().find(|s| s.name == *source) {
+                    None => errors.push(TypeError {
+                        message: format!(
+                            "component `{}` observes unknown source `{}`",
+                            comp.name, source
+                        ),
+                    }),
+                    Some(src_def) => {
+                        if !src_def.commands.iter().any(|c| c.name == *command) {
+                            errors.push(TypeError {
+                                message: format!(
+                                    "source `{}` has no command named `{}`",
+                                    source, command
+                                ),
+                            });
+                        }
+                    }
+                }
+                check_ui_nodes(bundle, comp, idle, errors);
+                check_ui_nodes(bundle, comp, running, errors);
+                check_ui_nodes(bundle, comp, succeeded, errors);
+                check_ui_nodes(bundle, comp, failed, errors);
+            }
+            UiNode::WhenValue { arms, .. } => {
+                for (_, body) in arms {
+                    check_ui_nodes(bundle, comp, body, errors);
+                }
+            }
             UiNode::WhenTarget { arms } => {
                 for (_, body) in arms {
                     check_ui_nodes(bundle, comp, body, errors);
                 }
             }
+            UiNode::Let { body, .. } => check_ui_nodes(bundle, comp, body, errors),
             UiNode::For { body, .. } => check_ui_nodes(bundle, comp, body, errors),
             UiNode::If {
                 then_branch,
@@ -161,48 +208,77 @@ fn check_ui_nodes(
             UiNode::ComponentRef {
                 name,
                 props,
+                events,
                 children,
             } => {
-                match bundle.get_component(name) {
-                    None => errors.push(TypeError {
+                if let Some(target_comp) = bundle.get_component(name) {
+                    check_props_list("component", name, &target_comp.properties, props, errors);
+                } else if let Some(target_widget) = bundle.get_widget(name) {
+                    check_props_list("widget", name, &target_widget.properties, props, errors);
+                } else {
+                    errors.push(TypeError {
                         message: format!(
-                            "component `{}` references undefined component `<{}>`",
+                            "component `{}` references undefined component or widget `<{}>`",
                             comp.name, name
                         ),
-                    }),
-                    Some(target_comp) => {
-                        let valid_props: BTreeSet<&str> = target_comp
-                            .properties
-                            .iter()
-                            .map(|p| p.name.as_str())
-                            .collect();
-                        for (pname, _) in props {
-                            if !valid_props.contains(pname.as_str()) {
-                                errors.push(TypeError {
-                                    message: format!(
-                                        "component `<{}>` has no property named `{}`",
-                                        name, pname
-                                    ),
-                                });
-                            }
-                        }
-                        for prop_decl in &target_comp.properties {
-                            if prop_decl.default.is_none()
-                                && !props.iter().any(|(k, _)| k == &prop_decl.name)
-                            {
-                                errors.push(TypeError {
-                                    message: format!(
-                                        "component `<{}>` is missing required property `{}`",
-                                        name, prop_decl.name
-                                    ),
-                                });
-                            }
-                        }
-                    }
+                    });
+                }
+                for ev in events {
+                    check_chunk_commands(bundle, comp, &ev.handler, errors);
                 }
                 check_ui_nodes(bundle, comp, children, errors);
             }
-            UiNode::Slot | UiNode::TextStatic(_) | UiNode::TextExpr(_) => {}
+            UiNode::HostListener { events } => {
+                for ev in events {
+                    check_chunk_commands(bundle, comp, &ev.handler, errors);
+                }
+            }
+            UiNode::SlotFill { children, .. } => check_ui_nodes(bundle, comp, children, errors),
+            UiNode::Slot { .. } | UiNode::TextStatic(_) | UiNode::TextExpr(_) => {}
+        }
+    }
+}
+
+fn check_pure_function(name: &str, chunk: &Chunk, errors: &mut Vec<TypeError>) {
+    for op in &chunk.ops {
+        match op {
+            Op::StoreState(var) => errors.push(TypeError {
+                message: format!("pure function `{}` cannot mutate state `{}`", name, var),
+            }),
+            Op::InvokeCommand { source, command, .. } => errors.push(TypeError {
+                message: format!(
+                    "pure function `{}` cannot invoke command `{}.{}`",
+                    name, source, command
+                ),
+            }),
+            _ => {}
+        }
+    }
+}
+
+fn check_props_list(
+    kind: &str,
+    name: &str,
+    declared: &[StateDecl],
+    provided: &[(String, Chunk)],
+    errors: &mut Vec<TypeError>,
+) {
+    let valid_props: BTreeSet<&str> = declared.iter().map(|p| p.name.as_str()).collect();
+    for (pname, _) in provided {
+        if !valid_props.contains(pname.as_str()) {
+            errors.push(TypeError {
+                message: format!("{} `<{}>` has no property named `{}`", kind, name, pname),
+            });
+        }
+    }
+    for prop_decl in declared {
+        if prop_decl.default.is_none() && !provided.iter().any(|(k, _)| k == &prop_decl.name) {
+            errors.push(TypeError {
+                message: format!(
+                    "{} `<{}>` is missing required property `{}`",
+                    kind, name, prop_decl.name
+                ),
+            });
         }
     }
 }
@@ -218,6 +294,9 @@ fn check_chunk_commands(
             source,
             command,
             arg_names,
+            ok_chunk,
+            err_chunk,
+            ..
         } = op
         {
             match bundle.sources.iter().find(|s| s.name == *source) {
@@ -243,6 +322,12 @@ fn check_chunk_commands(
                         );
                     }
                 },
+            }
+            if let Some(ok_c) = ok_chunk {
+                check_chunk_commands(bundle, comp, ok_c, errors);
+            }
+            if let Some(err_c) = err_chunk {
+                check_chunk_commands(bundle, comp, err_c, errors);
             }
         }
     }

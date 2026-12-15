@@ -1,5 +1,5 @@
 use crate::ir::{TargetDef, TargetPredicate};
-use crate::value::{QueryState, Value};
+use crate::value::{CommandState, QueryState, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -93,6 +93,17 @@ pub struct Route {
     pub params: BTreeMap<String, String>,
 }
 
+/// Stream delivery mode for incremental `StreamDelta` / `DataResult` updates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamDeliveryOp {
+    #[default]
+    Replace,
+    Append,
+    Patch,
+    Delta,
+}
+
 /// Input events fed into the Yuai VM through its Input Port.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -103,9 +114,20 @@ pub enum InputEvent {
         #[serde(default = "default_null")]
         payload: Value,
     },
+    HostEvent {
+        listener_id: String,
+        #[serde(default = "default_null")]
+        payload: Value,
+    },
     DataResult {
         demand_id: String,
         ok: bool,
+        value: Value,
+    },
+    StreamDelta {
+        demand_id: String,
+        #[serde(default)]
+        op: StreamDeliveryOp,
         value: Value,
     },
     CommandResult {
@@ -135,9 +157,22 @@ pub enum JsonInputEvent {
         #[serde(default)]
         payload: serde_json::Value,
     },
+    HostEvent {
+        listener_id: String,
+        #[serde(default)]
+        payload: serde_json::Value,
+    },
     DataResult {
         demand_id: String,
         ok: bool,
+        value: serde_json::Value,
+        #[serde(default)]
+        op: Option<StreamDeliveryOp>,
+    },
+    StreamDelta {
+        demand_id: String,
+        #[serde(default)]
+        op: StreamDeliveryOp,
         value: serde_json::Value,
     },
     CommandResult {
@@ -165,13 +200,40 @@ impl From<JsonInputEvent> for InputEvent {
                 event,
                 payload: Value::from_json(&payload),
             },
+            JsonInputEvent::HostEvent {
+                listener_id,
+                payload,
+            } => InputEvent::HostEvent {
+                listener_id,
+                payload: Value::from_json(&payload),
+            },
             JsonInputEvent::DataResult {
                 demand_id,
                 ok,
                 value,
-            } => InputEvent::DataResult {
+                op,
+            } => {
+                if ok && matches!(op, Some(StreamDeliveryOp::Append | StreamDeliveryOp::Patch | StreamDeliveryOp::Delta)) {
+                    InputEvent::StreamDelta {
+                        demand_id,
+                        op: op.unwrap(),
+                        value: Value::from_json(&value),
+                    }
+                } else {
+                    InputEvent::DataResult {
+                        demand_id,
+                        ok,
+                        value: Value::from_json(&value),
+                    }
+                }
+            }
+            JsonInputEvent::StreamDelta {
                 demand_id,
-                ok,
+                op,
+                value,
+            } => InputEvent::StreamDelta {
+                demand_id,
+                op,
                 value: Value::from_json(&value),
             },
             JsonInputEvent::CommandResult {
@@ -189,12 +251,49 @@ impl From<JsonInputEvent> for InputEvent {
     }
 }
 
+/// Ambient host-level listener registration emitted by `<Host onShortcut(...)={...} />`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ListenerOp {
+    Register {
+        listener_id: String,
+        kind: String,
+        spec: Option<String>,
+    },
+    Unregister {
+        listener_id: String,
+    },
+}
+
+impl ListenerOp {
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            ListenerOp::Register {
+                listener_id,
+                kind,
+                spec,
+            } => serde_json::json!({
+                "op": "register",
+                "listener_id": listener_id,
+                "kind": kind,
+                "spec": spec,
+            }),
+            ListenerOp::Unregister { listener_id } => serde_json::json!({
+                "op": "unregister",
+                "listener_id": listener_id,
+            }),
+        }
+    }
+}
+
 /// Output produced by every VM step (init or dispatch).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OutputBatch {
     pub patches: Vec<Patch>,
     pub demands: Vec<DemandOp>,
     pub commands: Vec<CommandInvoke>,
+    #[serde(default)]
+    pub listeners: Vec<ListenerOp>,
 }
 
 impl OutputBatch {
@@ -203,6 +302,7 @@ impl OutputBatch {
             "patches": self.patches.iter().map(Patch::to_json).collect::<Vec<_>>(),
             "demands": self.demands.iter().map(DemandOp::to_json).collect::<Vec<_>>(),
             "commands": self.commands.iter().map(CommandInvoke::to_json).collect::<Vec<_>>(),
+            "listeners": self.listeners.iter().map(ListenerOp::to_json).collect::<Vec<_>>(),
         })
     }
 }
@@ -316,9 +416,16 @@ pub enum RenderedNode {
         tag: String,
         /// Optional structured style identifier (matches `StyleDef.class_name`).
         style_id: Option<String>,
+        /// Additional composed style identifiers (`<Button::base::primary>`).
+        #[serde(default)]
+        extra_style_ids: Vec<String>,
         /// Evaluated dynamic style properties (e.g. `{"text-decoration": "line-through"}`).
         style_props: BTreeMap<String, String>,
+        /// Stringified attributes for HTML/TUI drivers.
         attrs: BTreeMap<String, String>,
+        /// Typed structured/binary/handle props for rich native/GPU/web widgets.
+        #[serde(default)]
+        props: BTreeMap<String, Value>,
         events: Vec<String>,
         children: Vec<RenderedNode>,
     },
@@ -342,20 +449,30 @@ impl RenderedNode {
                 id,
                 tag,
                 style_id,
+                extra_style_ids,
                 style_props,
                 attrs,
+                props,
                 events,
                 children,
-            } => serde_json::json!({
-                "kind": "element",
-                "id": id,
-                "tag": tag,
-                "style_id": style_id,
-                "style_props": style_props,
-                "attrs": attrs,
-                "events": events,
-                "children": children.iter().map(RenderedNode::to_json).collect::<Vec<_>>(),
-            }),
+            } => {
+                let mut json_props = serde_json::Map::new();
+                for (k, v) in props {
+                    json_props.insert(k.clone(), v.to_json());
+                }
+                serde_json::json!({
+                    "kind": "element",
+                    "id": id,
+                    "tag": tag,
+                    "style_id": style_id,
+                    "extra_style_ids": extra_style_ids,
+                    "style_props": style_props,
+                    "attrs": attrs,
+                    "props": json_props,
+                    "events": events,
+                    "children": children.iter().map(RenderedNode::to_json).collect::<Vec<_>>(),
+                })
+            }
             RenderedNode::Text { id, text } => serde_json::json!({
                 "kind": "text",
                 "id": id,
@@ -365,7 +482,7 @@ impl RenderedNode {
     }
 }
 
-/// Minimal UI patch operations consumed by HTML, TUI, Native, or Browser DOM drivers.
+/// Minimal UI patch operations consumed by HTML, TUI, Native, Garnet, or Browser DOM drivers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Patch {
     ReplaceRoot {
@@ -381,6 +498,15 @@ pub enum Patch {
         value: String,
     },
     RemoveAttr {
+        node_id: u32,
+        name: String,
+    },
+    SetProp {
+        node_id: u32,
+        name: String,
+        value: Value,
+    },
+    RemoveProp {
         node_id: u32,
         name: String,
     },
@@ -400,6 +526,16 @@ pub enum Patch {
     AppendChild {
         parent_id: u32,
         node: RenderedNode,
+    },
+    InsertChild {
+        parent_id: u32,
+        index: usize,
+        node: RenderedNode,
+    },
+    MoveChild {
+        parent_id: u32,
+        node_id: u32,
+        to_index: usize,
     },
     RemoveNode {
         node_id: u32,
@@ -433,6 +569,21 @@ impl Patch {
                 "node_id": node_id,
                 "name": name,
             }),
+            Patch::SetProp {
+                node_id,
+                name,
+                value,
+            } => serde_json::json!({
+                "op": "set_prop",
+                "node_id": node_id,
+                "name": name,
+                "value": value.to_json(),
+            }),
+            Patch::RemoveProp { node_id, name } => serde_json::json!({
+                "op": "remove_prop",
+                "node_id": node_id,
+                "name": name,
+            }),
             Patch::SetStyleProp {
                 node_id,
                 name,
@@ -458,6 +609,26 @@ impl Patch {
                 "parent_id": parent_id,
                 "node": node.to_json(),
             }),
+            Patch::InsertChild {
+                parent_id,
+                index,
+                node,
+            } => serde_json::json!({
+                "op": "insert_child",
+                "parent_id": parent_id,
+                "index": index,
+                "node": node.to_json(),
+            }),
+            Patch::MoveChild {
+                parent_id,
+                node_id,
+                to_index,
+            } => serde_json::json!({
+                "op": "move_child",
+                "parent_id": parent_id,
+                "node_id": node_id,
+                "to_index": to_index,
+            }),
             Patch::RemoveNode { node_id } => serde_json::json!({
                 "op": "remove_node",
                 "node_id": node_id,
@@ -474,9 +645,29 @@ pub struct Snapshot {
     /// Per-instance component state keyed by hierarchical instance path (e.g. "root", "root/Card#0").
     pub instance_state: BTreeMap<String, BTreeMap<String, Value>>,
     pub source_cache: BTreeMap<String, QueryState>,
+    #[serde(default)]
+    pub stream_views: BTreeMap<String, QueryState>,
+    #[serde(default)]
+    pub command_states: BTreeMap<String, CommandState>,
     pub active_demands: BTreeMap<String, ActiveDemand>,
+    #[serde(default)]
+    pub active_listeners: BTreeMap<String, ActiveListener>,
+    #[serde(default)]
+    pub node_ids: BTreeMap<String, u32>,
+    #[serde(default = "default_next_node_id")]
+    pub next_node_id: u32,
     pub rendered: Vec<RenderedNode>,
     pub next_command_id: u32,
+}
+
+fn default_next_node_id() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveListener {
+    pub kind: String,
+    pub spec: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

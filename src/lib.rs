@@ -479,6 +479,432 @@ component Main {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn open_ports_widgets_binary_handles_and_semantic_normalization() {
+        let src = r#"
+port garnet {
+  form: desktop
+  capabilities: [hover, gpu_canvas]
+  provides primitives { Box, Column, Row, Text, Button, Layer }
+  provides widgets { TimeSeriesChart }
+  provides styles { padding, color, background }
+  provides events { click, hover }
+  normalizes { Heading => Text }
+}
+
+port bare_tui {
+  form: terminal
+  capabilities: [keyboard]
+  provides primitives { Box, Column, Text }
+  provides styles { padding, color }
+  provides events { key }
+  normalizes { Heading => Text }
+}
+
+widget TimeSeriesChart {
+  property data : Handle
+  property yUnit : String = "%"
+  event onHover(point: Any)
+  fallback {
+    <Text>"Chart fallback"</Text>
+  }
+}
+
+source Telemetry {
+  query buffer(pid: Int) : Handle
+}
+
+component Main {
+  fun render {
+    <Column>
+      <Heading>"Panopticon"</Heading>
+      {when Telemetry.buffer(pid: 42) {
+        Pending => <Text>"Loading..."</Text>
+        Ready(buf) => <TimeSeriesChart data={buf} yUnit="ms" />
+      }}
+    </Column>
+  }
+}
+"#;
+        let bundle = compile(src).expect("compile open port + widget");
+        assert!(ports::check_bundle_against_port(&bundle, "garnet").unwrap().is_empty());
+        assert!(ports::check_bundle_against_port(&bundle, "bare_tui").unwrap().is_empty());
+
+        // Bidirectional `.port.json` <-> `.yuai` port manifest generation
+        let garnet_def = bundle.get_port("garnet").unwrap();
+        let json = serde_json::to_string_pretty(garnet_def).unwrap();
+        let parsed = ports::port_def_from_json(&json).unwrap();
+        assert_eq!(parsed.name, "garnet");
+        assert!(parsed.widgets.contains("TimeSeriesChart"));
+        let yuai_src = ports::port_def_to_yuai(&parsed);
+        assert!(yuai_src.contains("port garnet"));
+        assert!(yuai_src.contains("TimeSeriesChart"));
+
+        // On garnet port: renders TimeSeriesChart with typed Handle prop and normalizes Heading -> Text
+        let garnet_target = Target {
+            port: "garnet".into(),
+            form: "desktop".into(),
+            scheme: "dark".into(),
+            width: 1440,
+            capabilities: vec!["hover".into(), "gpu_canvas".into()],
+        };
+        let (mut vm, batch) = Vm::init_with_target(bundle.clone(), Route::default(), garnet_target);
+        let did = match &batch.demands[0] {
+            DemandOp::Subscribe { demand_id, .. } => demand_id.clone(),
+            _ => panic!("expected subscribe"),
+        };
+        let handle = Value::Handle {
+            kind: "SeriesBuffer".into(),
+            id: 7,
+            version: 3,
+        };
+        vm.dispatch(InputEvent::DataResult {
+            demand_id: did.clone(),
+            ok: true,
+            value: handle.clone(),
+        });
+
+        let RenderedNode::Element { children, .. } = &vm.rendered[0] else {
+            panic!("expected root Column");
+        };
+        // Heading normalized to Text on garnet
+        assert!(matches!(&children[0], RenderedNode::Element { tag, .. } if tag == "Text"));
+        // TimeSeriesChart receives typed Handle value in `props`
+        match &children[1] {
+            RenderedNode::Element { tag, props, .. } => {
+                assert_eq!(tag, "TimeSeriesChart");
+                assert_eq!(props.get("data"), Some(&handle));
+                assert_eq!(props.get("yUnit"), Some(&Value::String("ms".into())));
+            }
+            other => panic!("expected TimeSeriesChart widget, got {:?}", other),
+        }
+
+        // On bare_tui port (doesn't provide TimeSeriesChart): renders fallback automatically!
+        let tui_target = Target {
+            port: "bare_tui".into(),
+            form: "terminal".into(),
+            scheme: "dark".into(),
+            width: 80,
+            capabilities: vec!["keyboard".into()],
+        };
+        let (mut vm_tui, _) = Vm::init_with_target(bundle, Route::default(), tui_target);
+        vm_tui.dispatch(InputEvent::DataResult {
+            demand_id: did,
+            ok: true,
+            value: handle,
+        });
+        let html = html::render_nodes_html(&vm_tui.rendered);
+        assert!(html.contains("Chart fallback"));
+    }
+
+    #[test]
+    fn consumer_stream_combinators_window_collect_keyed_and_fold() {
+        let src = r#"
+source Telemetry {
+  stream metric(pid: Int) : Any
+  stream fibers(pid: Int) : Any
+}
+
+component Main {
+  fun render {
+    <Column>
+      {when Telemetry.metric(pid: 1) {
+        Ready(m) => <Text>"latest:#{m.cpu}"</Text>
+      }}
+      {when Telemetry.metric(pid: 1).window(2) {
+        Ready(pts) => <Text>"win:#{pts.len}:#{pts[0].cpu},#{pts[1].cpu}"</Text>
+      }}
+      {when Telemetry.metric(pid: 1).fold(0, (peak, m) => m.cpu > peak ? m.cpu : peak) {
+        Ready(peak) => <Text>"peak:#{peak}"</Text>
+      }}
+      {when Telemetry.fibers(pid: 1).keyed("id") {
+        Ready(fs) => <Text>"fibers:#{fs.len}:#{fs[0].name}"</Text>
+      }}
+    </Column>
+  }
+}
+"#;
+        let bundle = compile(src).expect("compile stream combinators");
+        let (mut vm, batch) = Vm::init(bundle, Route::default());
+        // Three consumers on Telemetry.metric(pid: 1) share ONE subscription + one for fibers
+        assert_eq!(batch.demands.len(), 2);
+
+        let metric_id = crate::vm::make_demand_id(
+            "Telemetry",
+            "metric",
+            &[("pid".into(), Value::Int(1))].into_iter().collect(),
+        );
+        let fibers_id = crate::vm::make_demand_id(
+            "Telemetry",
+            "fibers",
+            &[("pid".into(), Value::Int(1))].into_iter().collect(),
+        );
+
+        for cpu in [20, 85, 40] {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert("cpu".into(), Value::Int(cpu));
+            vm.dispatch(InputEvent::StreamDelta {
+                demand_id: metric_id.clone(),
+                op: crate::protocol::StreamDeliveryOp::Delta,
+                value: Value::Map(m),
+            });
+        }
+
+        // Keyed upsert + remove patch
+        let patch1 = Value::from_json(&serde_json::json!({
+            "upsert": [
+                { "id": "f1", "name": "main" },
+                { "id": "f2", "name": "gc" }
+            ]
+        }));
+        vm.dispatch(InputEvent::StreamDelta {
+            demand_id: fibers_id.clone(),
+            op: crate::protocol::StreamDeliveryOp::Patch,
+            value: patch1,
+        });
+        let patch2 = Value::from_json(&serde_json::json!({
+            "remove": ["f1"],
+            "upsert": [{ "id": "f2", "name": "gc-sweep" }]
+        }));
+        vm.dispatch(InputEvent::StreamDelta {
+            demand_id: fibers_id,
+            op: crate::protocol::StreamDeliveryOp::Patch,
+            value: patch2,
+        });
+
+        let html = html::render_nodes_html(&vm.rendered);
+        assert!(html.contains("latest:40"), "got: {}", html);
+        assert!(html.contains("win:2:85,40"), "got: {}", html);
+        assert!(html.contains("peak:85"), "got: {}", html);
+        assert!(html.contains("fibers:1:gc-sweep"), "got: {}", html);
+    }
+
+    #[test]
+    fn language_expressiveness_commands_host_listeners_and_slots() {
+        let src = r##"
+enum Severity { Info, Warn, Critical }
+
+fun formatKb(bytes: Int) : String {
+  let kb = bytes / 1024;
+  "#{kb} KB"
+}
+
+source Runtime {
+  command gc(pid: Int) : Result(String, String)
+}
+
+component Panel {
+  property title : String
+  event pick(name: String)
+
+  style btn {
+    color: #111;
+    when state {
+      hover => { color: #e8744a; }
+    }
+  }
+
+  fun render {
+    <Column>
+      <slot name="header" />
+      <Button::btn tooltip="Select panel" onClick={emit pick(title)}>{title}</Button>
+      <slot />
+    </Column>
+  }
+}
+
+component Main {
+  state palette : Bool = false
+  state picked : String = ""
+  state toast : String = ""
+  state sev : String = "Critical"
+
+  fun render {
+    <Column>
+      <Host onShortcut("mod+k")={palette = !palette} />
+      {if palette {
+        <Layer kind="modal">
+          <Host onShortcut("escape")={palette = false} />
+          <Text>"Palette Open"</Text>
+        </Layer>
+      }}
+      {let mem = formatKb(4096);
+        <Text>"Mem:#{mem} Route:#{Route.path}"</Text>
+      }
+      {when sev {
+        Critical => <Text>"SEV:CRIT"</Text>
+        _ => <Text>"SEV:OTHER"</Text>
+      }}
+      <Panel title="Heap" onPick={n => { picked = n; toast = "Picked #{n}" }}>
+        <Slot name="header"><Text>"HDR"</Text></Slot>
+        <Text>"BODY"</Text>
+      </Panel>
+      <Button onClick={
+        Runtime.gc(pid: 9) {
+          ok(msg) => { toast = "OK:#{msg}" }
+          err(e) => { toast = "ERR:#{e}" }
+        }
+      }>"GC"</Button>
+      {when Runtime.gc {
+        Idle => <Text>"GC:idle"</Text>
+        Running => <Text>"GC:running"</Text>
+        Succeeded(v) => <Text>"GC:ok:#{v}"</Text>
+        Failed(e) => <Text>"GC:err:#{e}"</Text>
+      }}
+      <Text>"picked:#{picked} toast:#{toast}"</Text>
+    </Column>
+  }
+}
+"##;
+        let bundle = compile(src).expect("compile full v2 expressiveness");
+        // Verify `when state { hover => ... }` lowers to CSS `:hover`
+        let css = html::compile_css(&bundle);
+        assert!(css.contains(".y-Panel-btn:hover"), "css: {}", css);
+
+        let route = Route {
+            path: "/process/9".into(),
+            params: Default::default(),
+        };
+        let (mut vm, batch) = Vm::init(bundle, route);
+        // `<Host onShortcut("mod+k") />` registered 1 listener
+        assert_eq!(batch.listeners.len(), 1);
+        let mod_k_id = match &batch.listeners[0] {
+            crate::protocol::ListenerOp::Register { listener_id, kind, spec } => {
+                assert_eq!(kind, "shortcut");
+                assert_eq!(spec.as_deref(), Some("mod+k"));
+                listener_id.clone()
+            }
+            _ => panic!("expected register"),
+        };
+
+        let html0 = html::render_nodes_html(&vm.rendered);
+        assert!(html0.contains("Mem:4 KB Route:/process/9"), "{}", html0);
+        assert!(html0.contains("SEV:CRIT"), "{}", html0);
+        assert!(html0.contains("HDR") && html0.contains("BODY"), "{}", html0);
+        assert!(html0.contains("title=\"Select panel\""), "{}", html0);
+        assert!(html0.contains("GC:idle"), "{}", html0);
+
+        // Trigger HostEvent mod+k -> opens palette & registers escape shortcut
+        let b_open = vm.dispatch(InputEvent::HostEvent {
+            listener_id: mod_k_id,
+            payload: Value::Null,
+        });
+        assert!(html::render_nodes_html(&vm.rendered).contains("Palette Open"));
+        let esc_id = b_open
+            .listeners
+            .iter()
+            .find_map(|l| match l {
+                crate::protocol::ListenerOp::Register { listener_id, spec, .. } if spec.as_deref() == Some("escape") => {
+                    Some(listener_id.clone())
+                }
+                _ => None,
+            })
+            .expect("escape listener registered");
+
+        // Trigger escape -> closes palette & unregisters escape listener
+        let b_close = vm.dispatch(InputEvent::HostEvent {
+            listener_id: esc_id.clone(),
+            payload: Value::Null,
+        });
+        assert!(!html::render_nodes_html(&vm.rendered).contains("Palette Open"));
+        assert!(b_close
+            .listeners
+            .iter()
+            .any(|l| matches!(l, crate::protocol::ListenerOp::Unregister { listener_id } if listener_id == &esc_id)));
+
+        // Click Panel button -> child `emit pick(title)` -> parent multi-statement handler
+        let btns = find_all_tag_ids(&vm.rendered, "Button");
+        vm.dispatch(InputEvent::UserEvent {
+            node_id: btns[0],
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        assert!(html::render_nodes_html(&vm.rendered).contains("picked:Heap toast:Picked Heap"));
+
+        // Click GC button -> Command Running -> CommandResult error -> Failed + inline err handler!
+        let b_cmd = vm.dispatch(InputEvent::UserEvent {
+            node_id: btns[1],
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        assert!(html::render_nodes_html(&vm.rendered).contains("GC:running"));
+        let cmd_id = b_cmd.commands[0].command_id;
+        vm.dispatch(InputEvent::CommandResult {
+            command_id: cmd_id,
+            ok: false,
+            value: Value::String("denied".into()),
+        });
+        let html_err = html::render_nodes_html(&vm.rendered);
+        assert!(html_err.contains("GC:err:denied"), "{}", html_err);
+        assert!(html_err.contains("toast:ERR:denied"), "{}", html_err);
+
+        // Pure helper enforcement: mutating state inside `fun` fails typecheck
+        let impure = r##"
+component Bad {
+  state x : Int = 0
+  fun bump() : Int { x = 1; x }
+  fun render { <Text>"#{bump()}"</Text> }
+}
+"##;
+        assert!(compile(impure).unwrap_err().message.contains("cannot mutate state"));
+    }
+
+    #[test]
+    fn stable_keyed_node_ids_and_insert_move_patches() {
+        let src = r#"
+source Rows {
+  query list() : List(Any)
+}
+
+component Main {
+  fun render {
+    <List>
+      {when Rows.list() {
+        Ready(items) =>
+          {for item of items key item.id {
+            <Item>{item.label}</Item>
+          }}
+      }}
+    </List>
+  }
+}
+"#;
+        let bundle = compile(src).expect("compile keyed list");
+        let (mut vm, batch) = Vm::init(bundle, Route::default());
+        let did = match &batch.demands[0] {
+            DemandOp::Subscribe { demand_id, .. } => demand_id.clone(),
+            _ => panic!("expected subscribe"),
+        };
+
+        vm.dispatch(InputEvent::DataResult {
+            demand_id: did.clone(),
+            ok: true,
+            value: Value::from_json(&serde_json::json!([
+                { "id": "a", "label": "Alpha" },
+                { "id": "b", "label": "Beta" }
+            ])),
+        });
+        let ids_initial = find_all_tag_ids(&vm.rendered, "Item");
+        assert_eq!(ids_initial.len(), 2);
+        let (id_a, id_b) = (ids_initial[0], ids_initial[1]);
+
+        // Prepend "c" and swap "b" before "a" -> existing IDs stay identical, emits InsertChild + MoveChild!
+        let b2 = vm.dispatch(InputEvent::DataResult {
+            demand_id: did,
+            ok: true,
+            value: Value::from_json(&serde_json::json!([
+                { "id": "c", "label": "Gamma" },
+                { "id": "b", "label": "Beta" },
+                { "id": "a", "label": "Alpha" }
+            ])),
+        });
+        let ids_after = find_all_tag_ids(&vm.rendered, "Item");
+        assert_eq!(ids_after[1], id_b);
+        assert_eq!(ids_after[2], id_a);
+        assert!(b2.patches.iter().any(|p| matches!(p, Patch::InsertChild { index: 0, .. })));
+        assert!(b2.patches.iter().any(|p| matches!(p, Patch::MoveChild { node_id, .. } if *node_id == id_b)));
+    }
+
     fn find_all_tag_ids(nodes: &[RenderedNode], target: &str) -> Vec<u32> {
         let mut out = Vec::new();
         for n in nodes {

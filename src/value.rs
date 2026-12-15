@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// Strictly serializable, deterministic runtime value.
-/// No closures, pointers, or host handles exist inside the Yuai VM.
+/// Supports structured data, inline binary buffers (`Bytes`), and opaque host
+/// resource references (`Handle`) without exposing closures or raw pointers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Value {
     Null,
@@ -11,6 +12,12 @@ pub enum Value {
     Int(i64),
     Float(f64),
     String(String),
+    Bytes(Vec<u8>),
+    Handle {
+        kind: String,
+        id: u64,
+        version: u64,
+    },
     List(Vec<Value>),
     Map(BTreeMap<String, Value>),
 }
@@ -23,8 +30,18 @@ impl Value {
             Value::Int(n) => *n != 0,
             Value::Float(f) => *f != 0.0 && !f.is_nan(),
             Value::String(s) => !s.is_empty(),
+            Value::Bytes(b) => !b.is_empty(),
+            Value::Handle { .. } => true,
             Value::List(l) => !l.is_empty(),
             Value::Map(m) => !m.is_empty(),
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Int(n) => Some(*n as f64),
+            Value::Float(f) => Some(*f),
+            _ => None,
         }
     }
 
@@ -35,15 +52,71 @@ impl Value {
             Value::Int(n) => n.to_string(),
             Value::Float(f) => f.to_string(),
             Value::String(s) => s.clone(),
+            Value::Bytes(b) => format!("<bytes:{}>", b.len()),
+            Value::Handle { kind, id, version } => format!("<handle:{}#{}@{}>", kind, id, version),
             Value::List(_) | Value::Map(_) => self.to_json().to_string(),
         }
     }
 
     pub fn get_field(&self, field: &str) -> Value {
         match self {
-            Value::Map(map) => map.get(field).cloned().unwrap_or(Value::Null),
-            Value::List(list) if field == "length" => Value::Int(list.len() as i64),
-            Value::String(s) if field == "length" => Value::Int(s.chars().count() as i64),
+            Value::Map(map) => match field {
+                "length" | "len" => map
+                    .get(field)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Int(map.len() as i64)),
+                "isEmpty" => map
+                    .get(field)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Bool(map.is_empty())),
+                _ => map.get(field).cloned().unwrap_or(Value::Null),
+            },
+            Value::List(list) => match field {
+                "length" | "len" => Value::Int(list.len() as i64),
+                "isEmpty" => Value::Bool(list.is_empty()),
+                "first" => list.first().cloned().unwrap_or(Value::Null),
+                "last" => list.last().cloned().unwrap_or(Value::Null),
+                _ => Value::Null,
+            },
+            Value::String(s) => match field {
+                "length" | "len" => Value::Int(s.chars().count() as i64),
+                "isEmpty" => Value::Bool(s.is_empty()),
+                _ => Value::Null,
+            },
+            Value::Bytes(b) => match field {
+                "length" | "len" => Value::Int(b.len() as i64),
+                "isEmpty" => Value::Bool(b.is_empty()),
+                _ => Value::Null,
+            },
+            Value::Handle { kind, id, version } => match field {
+                "kind" => Value::String(kind.clone()),
+                "id" => Value::Int(*id as i64),
+                "version" => Value::Int(*version as i64),
+                _ => Value::Null,
+            },
+            _ => Value::Null,
+        }
+    }
+
+    pub fn get_index(&self, idx: &Value) -> Value {
+        match (self, idx) {
+            (Value::List(list), Value::Int(i)) => {
+                let len = list.len() as i64;
+                let pos = if *i < 0 { len + *i } else { *i };
+                if pos >= 0 && (pos as usize) < list.len() {
+                    list[pos as usize].clone()
+                } else {
+                    Value::Null
+                }
+            }
+            (Value::Bytes(bytes), Value::Int(i)) => {
+                if *i >= 0 && (*i as usize) < bytes.len() {
+                    Value::Int(bytes[*i as usize] as i64)
+                } else {
+                    Value::Null
+                }
+            }
+            (Value::Map(map), Value::String(k)) => map.get(k).cloned().unwrap_or(Value::Null),
             _ => Value::Null,
         }
     }
@@ -64,6 +137,22 @@ impl Value {
                 Value::List(arr.iter().map(Value::from_json).collect())
             }
             serde_json::Value::Object(obj) => {
+                if let Some(arr) = obj.get("$bytes").and_then(|v| v.as_array()) {
+                    let bytes: Vec<u8> = arr
+                        .iter()
+                        .filter_map(|b| b.as_u64().map(|n| n as u8))
+                        .collect();
+                    return Value::Bytes(bytes);
+                }
+                if let Some(kind) = obj.get("$handle").and_then(|v| v.as_str()) {
+                    let id = obj.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let version = obj.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+                    return Value::Handle {
+                        kind: kind.to_string(),
+                        id,
+                        version,
+                    };
+                }
                 let mut map = BTreeMap::new();
                 for (k, val) in obj {
                     map.insert(k.clone(), Value::from_json(val));
@@ -82,6 +171,12 @@ impl Value {
                 .map(serde_json::Value::Number)
                 .unwrap_or(serde_json::Value::Null),
             Value::String(s) => serde_json::Value::String(s.clone()),
+            Value::Bytes(b) => serde_json::json!({ "$bytes": b }),
+            Value::Handle { kind, id, version } => serde_json::json!({
+                "$handle": kind,
+                "id": id,
+                "version": version,
+            }),
             Value::List(l) => serde_json::Value::Array(l.iter().map(Value::to_json).collect()),
             Value::Map(m) => {
                 let mut obj = serde_json::Map::new();
@@ -107,5 +202,15 @@ pub enum QueryState {
     Ready(Value),
     /// Previous value shown while an invalidated query refreshes in the background.
     Stale(Value),
-    Failed(String),
+    /// Structured or string failure payload from the host.
+    Failed(Value),
+}
+
+/// Built-in reactive lifecycle state for external source commands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CommandState {
+    Idle,
+    Running,
+    Succeeded(Value),
+    Failed(Value),
 }

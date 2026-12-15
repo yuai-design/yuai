@@ -1,16 +1,19 @@
 use crate::compiler;
-use crate::ir::{Bundle, BundleRequires, TargetDef, TargetPredicate};
+use crate::ir::{Bundle, BundleRequires, PortDef, TargetDef, TargetPredicate, PORTABLE_PRIMITIVES};
 use crate::protocol::Target;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-/// Capability set provided by an output port driver.
+/// Capability set provided by an output port driver (built-in or user-defined).
 #[derive(Debug, Clone)]
 pub struct PortCapabilities {
     pub name: String,
     pub sample_target: Target,
+    pub primitives: BTreeSet<String>,
+    pub widgets: BTreeSet<String>,
     pub styles: BTreeSet<String>,
     pub events: BTreeSet<String>,
+    pub normalizes: BTreeMap<String, String>,
 }
 
 impl PortCapabilities {
@@ -21,6 +24,91 @@ impl PortCapabilities {
     pub fn provides_event(&self, ev: &str) -> bool {
         self.events.contains(ev)
     }
+
+    pub fn provides_widget(&self, name: &str) -> bool {
+        self.widgets.contains(name)
+    }
+
+    pub fn provides_primitive(&self, name: &str) -> bool {
+        self.primitives.contains(name) || self.normalizes.contains_key(name)
+    }
+
+    /// Construct open-ended `PortCapabilities` from a `.yuai` `port` declaration or `.port.json` manifest.
+    pub fn from_port_def(def: &PortDef) -> Self {
+        let primitives = if def.primitives.is_empty() {
+            PORTABLE_PRIMITIVES.iter().map(|s| s.to_string()).collect()
+        } else {
+            def.primitives.clone()
+        };
+        Self {
+            name: def.name.clone(),
+            sample_target: Target {
+                port: def.name.clone(),
+                form: def.form.clone(),
+                scheme: "light".into(),
+                width: 1280,
+                capabilities: def.capabilities.clone(),
+            },
+            primitives,
+            widgets: def.widgets.clone(),
+            styles: def.styles.clone(),
+            events: def.events.clone(),
+            normalizes: def.normalizes.clone(),
+        }
+    }
+
+    /// Export to a serializable `PortDef` (for `.port.json` or `.yuai` codegen).
+    pub fn to_port_def(&self) -> PortDef {
+        PortDef {
+            name: self.name.clone(),
+            form: self.sample_target.form.clone(),
+            capabilities: self.sample_target.capabilities.clone(),
+            primitives: self.primitives.clone(),
+            widgets: self.widgets.clone(),
+            styles: self.styles.clone(),
+            events: self.events.clone(),
+            normalizes: self.normalizes.clone(),
+        }
+    }
+}
+
+/// Generate a `.yuai` `port` declaration from any `PortDef` (e.g. converted from `.port.json`).
+pub fn port_def_to_yuai(def: &PortDef) -> String {
+    let mut out = format!("port {} {{\n", def.name);
+    out.push_str(&format!("  form: {}\n", def.form));
+    if !def.capabilities.is_empty() {
+        out.push_str(&format!("  capabilities: [{}]\n", def.capabilities.join(", ")));
+    }
+    if !def.primitives.is_empty() {
+        let items: Vec<&str> = def.primitives.iter().map(String::as_str).collect();
+        out.push_str(&format!("  provides primitives {{ {} }}\n", items.join(", ")));
+    }
+    if !def.widgets.is_empty() {
+        let items: Vec<&str> = def.widgets.iter().map(String::as_str).collect();
+        out.push_str(&format!("  provides widgets {{ {} }}\n", items.join(", ")));
+    }
+    if !def.styles.is_empty() {
+        let items: Vec<&str> = def.styles.iter().map(String::as_str).collect();
+        out.push_str(&format!("  provides styles {{ {} }}\n", items.join(", ")));
+    }
+    if !def.events.is_empty() {
+        let items: Vec<&str> = def.events.iter().map(String::as_str).collect();
+        out.push_str(&format!("  provides events {{ {} }}\n", items.join(", ")));
+    }
+    if !def.normalizes.is_empty() {
+        out.push_str("  normalizes {\n");
+        for (k, v) in &def.normalizes {
+            out.push_str(&format!("    {} => {}\n", k, v));
+        }
+        out.push_str("  }\n");
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Parse a `.port.json` manifest into a `PortDef`.
+pub fn port_def_from_json(json: &str) -> Result<PortDef, String> {
+    serde_json::from_str(json).map_err(|e| format!("invalid port manifest JSON: {}", e))
 }
 
 /// Built-in registry of output port capabilities (`web`, `ios`, `macos`, `tui`).
@@ -43,6 +131,8 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
 
     let mut styles: BTreeSet<String> = portable_styles.iter().map(|s| s.to_string()).collect();
     let mut events: BTreeSet<String> = base_events.iter().map(|s| s.to_string()).collect();
+
+    let primitives: BTreeSet<String> = PORTABLE_PRIMITIVES.iter().map(|s| s.to_string()).collect();
 
     match name.to_lowercase().as_str() {
         "web" => {
@@ -69,8 +159,11 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
             Some(PortCapabilities {
                 name: "web".into(),
                 sample_target: Target::web_desktop(),
+                primitives,
+                widgets: BTreeSet::new(),
                 styles,
                 events,
+                normalizes: BTreeMap::new(),
             })
         }
         "ios" => {
@@ -87,8 +180,11 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
             Some(PortCapabilities {
                 name: "ios".into(),
                 sample_target: Target::ios(),
+                primitives,
+                widgets: BTreeSet::new(),
                 styles,
                 events,
+                normalizes: BTreeMap::new(),
             })
         }
         "macos" => {
@@ -109,8 +205,11 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
             Some(PortCapabilities {
                 name: "macos".into(),
                 sample_target: Target::macos(),
+                primitives,
+                widgets: BTreeSet::new(),
                 styles,
                 events,
+                normalizes: BTreeMap::new(),
             })
         }
         "tui" => {
@@ -118,11 +217,17 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
                 styles.insert(s.into());
             }
             events.insert("key".into());
+            let mut normalizes = BTreeMap::new();
+            normalizes.insert("Form".into(), "Column".into());
+            normalizes.insert("Layer".into(), "Box".into());
             Some(PortCapabilities {
                 name: "tui".into(),
                 sample_target: Target::tui(),
+                primitives,
+                widgets: BTreeSet::new(),
                 styles,
                 events,
+                normalizes,
             })
         }
         _ => None,
@@ -148,8 +253,16 @@ impl fmt::Display for BundleGap {
 }
 
 pub fn check_bundle_against_port(bundle: &Bundle, port_name: &str) -> Result<Vec<BundleGap>, String> {
-    let port = builtin_port(port_name)
-        .ok_or_else(|| format!("unknown port '{}' (available: web, ios, macos, tui)", port_name))?;
+    let port = bundle
+        .get_port(port_name)
+        .map(PortCapabilities::from_port_def)
+        .or_else(|| builtin_port(port_name))
+        .ok_or_else(|| {
+            format!(
+                "unknown port '{}' (declare `port {} {{ ... }}` or use built-in: web, ios, macos, tui)",
+                port_name, port_name
+            )
+        })?;
     let mut gaps = Vec::new();
     for s in &bundle.requires.styles {
         if !port.provides_style(s) {
@@ -167,6 +280,17 @@ pub fn check_bundle_against_port(bundle: &Bundle, port_name: &str) -> Result<Vec
                 name: e.clone(),
                 missing_on: port.name.clone(),
             });
+        }
+    }
+    for t in &bundle.requires.tags {
+        if let Some(wdef) = bundle.get_widget(t) {
+            if wdef.fallback.is_empty() && !port.provides_widget(t) {
+                gaps.push(BundleGap {
+                    kind: "widget",
+                    name: t.clone(),
+                    missing_on: port.name.clone(),
+                });
+            }
         }
     }
     Ok(gaps)
@@ -443,12 +567,12 @@ pub fn compute_requires(bundle: &Bundle) -> BundleRequires {
                 req.styles.insert(p.name.clone());
             }
         }
-        collect_ui_requires(&comp.render, &mut req);
+        collect_ui_requires(bundle, &comp.render, &mut req);
     }
     req
 }
 
-fn collect_ui_requires(nodes: &[crate::ir::UiNode], req: &mut BundleRequires) {
+fn collect_ui_requires(bundle: &Bundle, nodes: &[crate::ir::UiNode], req: &mut BundleRequires) {
     use crate::ir::UiNode;
     for n in nodes {
         match n {
@@ -462,32 +586,68 @@ fn collect_ui_requires(nodes: &[crate::ir::UiNode], req: &mut BundleRequires) {
                 for ev in events {
                     req.events.insert(ev.event.clone());
                 }
-                collect_ui_requires(children, req);
+                collect_ui_requires(bundle, children, req);
             }
             UiNode::When {
                 pending,
                 failed,
+                stale,
                 ready,
                 ..
             } => {
-                collect_ui_requires(pending, req);
-                collect_ui_requires(failed, req);
-                collect_ui_requires(ready, req);
+                collect_ui_requires(bundle, pending, req);
+                collect_ui_requires(bundle, failed, req);
+                collect_ui_requires(bundle, stale, req);
+                collect_ui_requires(bundle, ready, req);
+            }
+            UiNode::WhenCommand {
+                idle,
+                running,
+                succeeded,
+                failed,
+                ..
+            } => {
+                collect_ui_requires(bundle, idle, req);
+                collect_ui_requires(bundle, running, req);
+                collect_ui_requires(bundle, succeeded, req);
+                collect_ui_requires(bundle, failed, req);
+            }
+            UiNode::WhenValue { arms, .. } => {
+                for (_, body) in arms {
+                    collect_ui_requires(bundle, body, req);
+                }
             }
             UiNode::WhenTarget { arms } => {
                 for (_, body) in arms {
-                    collect_ui_requires(body, req);
+                    collect_ui_requires(bundle, body, req);
                 }
             }
-            UiNode::For { body, .. } => collect_ui_requires(body, req),
+            UiNode::Let { body, .. } | UiNode::For { body, .. } => {
+                collect_ui_requires(bundle, body, req);
+            }
             UiNode::If {
                 then_branch,
                 else_branch,
                 ..
             } => {
-                collect_ui_requires(then_branch, req);
-                collect_ui_requires(else_branch, req);
+                collect_ui_requires(bundle, then_branch, req);
+                collect_ui_requires(bundle, else_branch, req);
             }
+            UiNode::ComponentRef {
+                name,
+                events,
+                children,
+                ..
+            } => {
+                if bundle.get_widget(name).is_some() {
+                    req.tags.insert(name.clone());
+                    for ev in events {
+                        req.events.insert(ev.event.clone());
+                    }
+                }
+                collect_ui_requires(bundle, children, req);
+            }
+            UiNode::SlotFill { children, .. } => collect_ui_requires(bundle, children, req),
             _ => {}
         }
     }
@@ -590,13 +750,41 @@ fn parse_scanned_style_body(src: &str, body_start: usize, body_end: usize) -> Sc
         {
             i += 4;
             skip_ws_and_comments(src, &mut i, body_end);
-            // skip "target"
+            let subj_start = i;
             while i < body_end && is_ident_char(src.as_bytes()[i]) {
                 i += 1;
             }
+            let subject = &src[subj_start..i];
             skip_ws_and_comments(src, &mut i, body_end);
             if i < body_end && src.as_bytes()[i] == b'{' {
                 if let Some(when_end) = find_matching_brace(src, i) {
+                    if subject == "state" {
+                        // State rules (`hover`, `focus`, etc.) are valid across targets; scan their props as top-level style props
+                        let mut k = i + 1;
+                        while k < when_end {
+                            skip_ws_and_comments(src, &mut k, when_end);
+                            if k >= when_end {
+                                break;
+                            }
+                            while k + 1 < when_end && &src[k..k + 2] != "=>" {
+                                k += 1;
+                            }
+                            if k + 2 <= when_end {
+                                k += 2;
+                            }
+                            skip_ws_and_comments(src, &mut k, when_end);
+                            if k < when_end && src.as_bytes()[k] == b'{' {
+                                if let Some(arm_end) = find_matching_brace(src, k) {
+                                    top_props.extend(scan_props_in_range(src, k + 1, arm_end));
+                                    k = arm_end + 1;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        i = when_end + 1;
+                        continue;
+                    }
                     let mut k = i + 1;
                     while k < when_end {
                         skip_ws_and_comments(src, &mut k, when_end);
