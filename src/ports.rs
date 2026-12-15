@@ -341,10 +341,34 @@ impl Diagnostic {
     }
 }
 
-/// Check a `.yuai` source file against a list of target port names.
+/// Check a `.yuai` source file against target port names.
+/// Tries standalone single-file compilation first (for directories of independent files),
+/// and automatically falls back to full multi-file project compilation (`compile_file`)
+/// when the file uses cross-file `use` imports or custom `port` declarations from sibling files.
+pub fn check_file(path: &std::path::Path, target_names: &[String]) -> Result<Vec<Diagnostic>, String> {
+    let source = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+    if let Ok(bundle) = compiler::compile(&source) {
+        if let Ok(diags) = check_source_with_bundle(&source, &bundle, target_names) {
+            return Ok(diags);
+        }
+    }
+    let bundle = compiler::compile_file(path).map_err(|e| e.to_string())?;
+    check_source_with_bundle(&source, &bundle, target_names)
+}
+
+/// Check a `.yuai` source string against a list of target port names (supports custom `port` declarations).
 pub fn check_source(source: &str, target_names: &[String]) -> Result<Vec<Diagnostic>, String> {
-    let ports = resolve_ports(target_names)?;
     let bundle = compiler::compile(source).map_err(|e| e.to_string())?;
+    check_source_with_bundle(source, &bundle, target_names)
+}
+
+fn check_source_with_bundle(
+    source: &str,
+    bundle: &Bundle,
+    target_names: &[String],
+) -> Result<Vec<Diagnostic>, String> {
+    let ports = resolve_ports_with_bundle(target_names, bundle)?;
     let scanned = scan_style_blocks(source);
     let lines: Vec<&str> = source.lines().collect();
     let mut diagnostics = Vec::new();
@@ -528,6 +552,27 @@ fn resolve_ports(names: &[String]) -> Result<Vec<PortCapabilities>, String> {
     Ok(out)
 }
 
+fn resolve_ports_with_bundle(
+    names: &[String],
+    bundle: &Bundle,
+) -> Result<Vec<PortCapabilities>, String> {
+    let mut out = Vec::new();
+    for n in names {
+        let p = bundle
+            .get_port(n)
+            .map(PortCapabilities::from_port_def)
+            .or_else(|| builtin_port(n))
+            .ok_or_else(|| {
+                format!(
+                    "unknown target port '{}' (declare `port {} {{ ... }}` or use built-in: web, ios, macos, tui)",
+                    n, n
+                )
+            })?;
+        out.push(p);
+    }
+    Ok(out)
+}
+
 fn target_matches_port_pred(target: &Target, pred: &TargetPredicate, named: &[TargetDef]) -> bool {
     match pred {
         TargetPredicate::Port(p) => target.port.eq_ignore_ascii_case(p),
@@ -561,6 +606,11 @@ fn parse_predicate_snippet(pred_src: &str) -> Result<TargetPredicate, String> {
 /// Compute inferred `BundleRequires` from a compiled `Bundle`.
 pub fn compute_requires(bundle: &Bundle) -> BundleRequires {
     let mut req = BundleRequires::default();
+    for s in &bundle.styles {
+        for p in &s.props {
+            req.styles.insert(p.name.clone());
+        }
+    }
     for comp in &bundle.components {
         for s in &comp.styles {
             for p in &s.props {
@@ -587,18 +637,6 @@ fn collect_ui_requires(bundle: &Bundle, nodes: &[crate::ir::UiNode], req: &mut B
                     req.events.insert(ev.event.clone());
                 }
                 collect_ui_requires(bundle, children, req);
-            }
-            UiNode::When {
-                pending,
-                failed,
-                stale,
-                ready,
-                ..
-            } => {
-                collect_ui_requires(bundle, pending, req);
-                collect_ui_requires(bundle, failed, req);
-                collect_ui_requires(bundle, stale, req);
-                collect_ui_requires(bundle, ready, req);
             }
             UiNode::WhenValue { arms, .. } => {
                 for (_, body) in arms {

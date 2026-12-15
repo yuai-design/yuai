@@ -15,6 +15,8 @@ pub mod lsp;
 pub mod ports;
 pub mod protocol;
 pub mod signing;
+#[cfg(feature = "compiler")]
+pub mod test_runner;
 pub mod tui;
 #[cfg(feature = "compiler")]
 pub mod typecheck;
@@ -86,7 +88,7 @@ component TodoList {
         assert_eq!(bundle.entry, "TodoList");
         let css = html::compile_css(&bundle);
         assert!(css.contains(".y-TodoList-item"));
-        assert!(css.contains("var(--y-text-decoration)"));
+        assert!(css.contains("var(--y-item--text-decoration)"));
 
         let bundle_bytes = bundle.to_bytes().expect("bundle serialize");
         let reloaded_bundle = Bundle::from_bytes(&bundle_bytes).expect("bundle deserialize");
@@ -129,7 +131,7 @@ component TodoList {
         let ssr_html = html::render_nodes_html(&vm.rendered);
         assert!(ssr_html.contains("Build Yuai"));
         assert!(ssr_html.contains("Ship Wasm"));
-        assert!(ssr_html.contains("--y-text-decoration: line-through"));
+        assert!(ssr_html.contains("--y-item--text-decoration: line-through"));
 
         // Verify the exact same VM tree renders cleanly to the Terminal (TUI) driver!
         let tui_out = tui::render_tui(&vm.bundle, &vm.rendered, false);
@@ -210,8 +212,8 @@ component Adaptive {
         let (ios_vm, _) = Vm::init_with_target(bundle.clone(), Route::default(), Target::ios());
         let ios_html = html::render_nodes_html(&ios_vm.rendered);
         assert!(ios_html.contains("Mobile Layout"));
-        assert!(ios_html.contains("--y-corner-radius: 16px"));
-        assert!(ios_html.contains("--y-padding: 0.5rem"));
+        assert!(ios_html.contains("--y-card--corner-radius: 16px"));
+        assert!(ios_html.contains("--y-card--padding: 0.5rem"));
 
         // 3. Cross-device handoff: snapshot from iOS -> restore -> TargetChanged to TUI!
         let snap = ios_vm.snapshot().expect("snap");
@@ -325,7 +327,7 @@ component App {
 
         // 1. Language-agnostic Contract Spec JSON
         let spec_json = codegen::contract_spec_json(&bundle).expect("json spec");
-        assert!(spec_json.contains("\"spec_version\": 1"));
+        assert!(spec_json.contains("\"spec_version\": 2"));
         assert!(spec_json.contains("\"invalidates\""));
         assert!(spec_json.contains("\"onlineCount\""));
 
@@ -1062,6 +1064,368 @@ component Bad {
 "##;
         let err_eq = compile(bad_eq_demand).unwrap_err();
         assert!(err_eq.message.contains("use `signal x => S.q(...)`"), "{}", err_eq.message);
+    }
+
+    #[test]
+    fn ergonomics_boolean_attrs_control_flow_list_transforms_and_css_scoping() {
+        let src = r##"
+enum Severity { Info, Warn, Critical }
+
+fun severityLabel(s: Severity) : String {
+  when s {
+    Critical => "HIGH"
+    Warn => "MED"
+    Info => "LOW"
+  }
+}
+
+component Main {
+  signal busy : Bool = false
+  signal draft : String = ""
+  signal items = [
+    { name: "db", cpu: 85 },
+    { name: "web", cpu: 12 },
+    { name: "worker", cpu: 48 }
+  ]
+
+  style tone(c: String) { color: #{c}; }
+  style accent(c: String) { color: #{c}; }
+
+  fun render {
+    <Column>
+      <Box::tone("red")::accent("blue")>
+        <Text>"#{severityLabel(Critical)}"</Text>
+      </Box>
+      <Button disabled={busy} onClick={
+        if draft.trim().len > 0 {
+          busy = true
+          draft = ""
+        } else {
+          busy = false
+        }
+      }>"Submit"</Button>
+      <Input value={draft} onInput={v => draft = v} />
+      {let hot = items.filter(p => p.cpu > 20).sortByDesc(p => p.cpu).map(p => p.name);
+        <Text>"Hot:#{hot.join(\",\")}"</Text>
+      }
+      {when busy {
+        true => {
+          <Heading>"Working"</Heading>
+          <Text>"Please wait"</Text>
+        }
+        false => {
+          <Heading>"Ready"</Heading>
+          <Text>"Idle"</Text>
+        }
+      }}
+    </Column>
+  }
+}
+"##;
+        let bundle = compile(src).expect("compile ergonomics");
+        let css = html::compile_css(&bundle);
+        assert!(css.contains("var(--y-tone--color)"), "{}", css);
+        assert!(css.contains("var(--y-accent--color)"), "{}", css);
+
+        let (mut vm, _) = Vm::init(bundle, Route::default());
+        let html0 = html::render_nodes_html(&vm.rendered);
+        assert!(html0.contains("HIGH"), "{}", html0);
+        assert!(html0.contains("Hot:db,worker"), "{}", html0);
+        assert!(html0.contains("Ready") && html0.contains("Idle"), "{}", html0);
+        // Boolean attribute `disabled={false}` MUST be omitted in HTML!
+        assert!(!html0.contains("disabled"), "should omit disabled=false: {}", html0);
+        // Scoped CSS vars do not collide
+        assert!(html0.contains("--y-tone--color: red"), "{}", html0);
+        assert!(html0.contains("--y-accent--color: blue"), "{}", html0);
+
+        // Clicking Submit while draft is empty takes `else` branch (busy stays false -> zero-change skip!)
+        let btn_id = find_tag_id(&vm.rendered, "Button").unwrap();
+        let before_exec = vm.stats.executed_component_renders;
+        let _ = vm.dispatch(InputEvent::UserEvent {
+            node_id: btn_id,
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        assert_eq!(vm.stats.executed_component_renders, before_exec);
+        assert!(vm.stats.skipped_reconciles >= 1);
+
+        // Type draft then Submit -> `if` branch sets busy=true -> bare `disabled` attribute emitted!
+        let inp_id = find_tag_id(&vm.rendered, "Input").unwrap();
+        vm.dispatch(InputEvent::UserEvent {
+            node_id: inp_id,
+            event: "input".into(),
+            payload: Value::String("go".into()),
+        });
+        vm.dispatch(InputEvent::UserEvent {
+            node_id: btn_id,
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        let html1 = html::render_nodes_html(&vm.rendered);
+        assert!(html1.contains(" disabled>"), "expected bare disabled attr: {}", html1);
+        assert!(html1.contains("Working") && html1.contains("Please wait"), "{}", html1);
+    }
+
+    #[test]
+    fn stores_themes_shared_styles_routes_and_signal_selective_rerender() {
+        let src = r##"
+theme {
+  accent: "#0ea5e9"
+  surface: "#ffffff"
+  when target {
+    scheme(dark) => {
+      surface: "#0b1120"
+    }
+  }
+}
+
+style panel {
+  background: $surface;
+  padding: 1rem;
+}
+
+store Workspace {
+  signal selectedPid : Int = 9
+  signal countA : Int = 0
+  signal countB : Int = 0
+  signal selectedLabel => "PID:#{selectedPid}"
+
+  fun select(pid: Int) {
+    selectedPid = pid
+  }
+  fun bumpA() {
+    countA = countA + 1
+  }
+}
+
+component PaneA {
+  fun render {
+    <Box::panel>
+      <Text>"A:#{Workspace.countA} #{Workspace.selectedLabel}"</Text>
+      <Button onClick={Workspace.bumpA()}>"BumpA"</Button>
+    </Box>
+  }
+}
+
+component PaneB {
+  fun render {
+    <Box>
+      <Text>"B:#{Workspace.countB} #{theme.surface}"</Text>
+    </Box>
+  }
+}
+
+component ChildRow {
+  property id : Int
+  signal clicks : Int = 0
+  fun render {
+    <Button onClick={clicks = clicks + 1}>"Row#{id}:#{clicks}"</Button>
+  }
+}
+
+component Main {
+  signal showExtra : Bool = true
+  fun render {
+    <Column>
+      <Text>"Route:#{Route.path} Match:#{Route.matches(\"/process/:pid\")}"</Text>
+      <Button onClick={Route.go("/process/42")}>"Go42"</Button>
+      <Button onClick={showExtra = !showExtra}>"Toggle"</Button>
+      <PaneA />
+      <PaneB />
+      {if showExtra {
+        <ChildRow id={1} />
+      }}
+    </Column>
+  }
+}
+"##;
+        let bundle = compile(src).expect("compile stores/themes/routes");
+        let css = html::compile_css(&bundle);
+        assert!(css.contains("--y-theme-accent: #0ea5e9"), "{}", css);
+        assert!(css.contains("var(--y-theme-surface)"), "{}", css);
+        assert!(css.contains("@media (prefers-color-scheme: dark)"), "{}", css);
+
+        let (mut vm, _) = Vm::init(bundle.clone(), Route { path: "/".into(), params: Default::default() });
+        let html0 = html::render_nodes_html(&vm.rendered);
+        assert!(html0.contains("A:0 PID:9"), "{}", html0);
+        assert!(html0.contains("B:0 #ffffff"), "{}", html0);
+        assert!(html0.contains("Match:false"), "{}", html0);
+        assert!(vm.instance_state.len() >= 4); // root, PaneA, PaneB, ChildRow
+
+        // 1. Click BumpA -> Workspace.countA changes:
+        //    PaneA MUST re-render, while PaneB & ChildRow MUST BE SKIPPED by signal-driven cache!
+        let btns = find_all_tag_ids(&vm.rendered, "Button");
+        // btns: [0]=Go42, [1]=Toggle, [2]=BumpA, [3]=Row#1
+        let skipped_before = vm.stats.skipped_component_renders;
+        let exec_before = vm.stats.executed_component_renders;
+        vm.dispatch(InputEvent::UserEvent {
+            node_id: btns[2],
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        let html1 = html::render_nodes_html(&vm.rendered);
+        assert!(html1.contains("A:1 PID:9"), "{}", html1);
+        // Root + PaneA re-rendered (2), PaneB + ChildRow were skipped (2)!
+        assert_eq!(vm.stats.executed_component_renders - exec_before, 2);
+        assert_eq!(vm.stats.skipped_component_renders - skipped_before, 2);
+
+        // 2. Navigate via Route.go("/process/42") -> emits RouteOp + updates Route.matches!
+        let nav_batch = vm.dispatch(InputEvent::UserEvent {
+            node_id: btns[0],
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        assert_eq!(nav_batch.routes.len(), 1);
+        assert_eq!(
+            nav_batch.routes[0],
+            crate::protocol::RouteOp::Navigate {
+                path: "/process/42".into(),
+                replace: false
+            }
+        );
+        assert!(html::render_nodes_html(&vm.rendered).contains("Match:true"));
+
+        // 3. Unmount GC: toggle showExtra=false -> ChildRow instance_state & node_ids are pruned!
+        let states_before = vm.instance_state.len();
+        let nodes_before = vm.node_ids.len();
+        vm.dispatch(InputEvent::UserEvent {
+            node_id: btns[1],
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        assert!(vm.instance_state.len() < states_before);
+        assert!(vm.node_ids.len() < nodes_before);
+
+        // 4. Snapshot + restore preserves Store state (`countA == 1`)!
+        let snap = vm.snapshot().expect("snapshot");
+        let restored = Vm::restore(bundle, &snap).expect("restore");
+        assert!(html::render_nodes_html(&restored.rendered).contains("A:1 PID:9"));
+    }
+
+    #[test]
+    fn typecheck_schema_fields_exhaustiveness_contract_spec_v2_and_yuai_test_runner() {
+        // 1. Schema field typo caught at compile time!
+        let bad_field = r##"
+schema Task { id: ID, title: String }
+source Tasks { query list() : List(Task) }
+component Main {
+  fun render {
+    {when Tasks.list() {
+      Ready(items) => {for t of items { <Text>{t.titel}</Text> }}
+    }}
+  }
+}
+"##;
+        let err = compile(bad_field).unwrap_err();
+        assert!(err.message.contains("no field named `titel`"), "{}", err.message);
+
+        // 2. Non-exhaustive enum `when` caught at compile time!
+        let bad_enum = r#"
+enum Mode { Fast, Safe, Turbo }
+component Main {
+  property mode : Mode = Fast
+  fun render {
+    {when mode {
+      Fast => <Text>"F"</Text>
+      Safe => <Text>"S"</Text>
+    }}
+  }
+}
+"#;
+        let err = compile(bad_enum).unwrap_err();
+        assert!(err.message.contains("missing variant(s) Turbo"), "{}", err.message);
+
+        // 3. Custom port checking in `ports::check_source` + v2 ContractSpec + declarative `test` block!
+        let full = r##"
+enum Status { Ok, Err }
+schema Metric { ts: Int, raw: Bytes, buf: Handle }
+
+port garnet {
+  form: desktop
+  provides styles { padding, color, gpu-blur }
+  provides widgets { Chart }
+  provides events { click }
+}
+
+widget Chart {
+  property data : Handle
+  fallback { <Text>"No chart"</Text> }
+}
+
+store Ui {
+  signal count : Int = 0
+  fun inc() { count = count + 1 }
+}
+
+source Runtime {
+  query metrics() : Map(String, Metric)
+  command gc(pid: Int) : Result(String, Any)
+}
+
+component Main {
+  signal gc : Signal(CommandState(String, Any)) = Idle
+  style box {
+    padding: 4px;
+    when target {
+      port(garnet) => { gpu-blur: 8px; }
+    }
+  }
+  fun render {
+    <Column::box>
+      <Text>"Count:#{Ui.count}"</Text>
+      <Button onClick={Ui.inc()}>"Inc"</Button>
+      <Button onClick={gc = Runtime.gc(pid: 9)}>"Collect"</Button>
+      {when gc {
+        Idle => <Text>"Waiting"</Text>
+        Running => <Text>"Running"</Text>
+        Succeeded(v) => <Text>"Done:#{v}"</Text>
+        Failed(e) => <Text>"Err:#{e}"</Text>
+      }}
+    </Column>
+  }
+}
+
+test "store action and command signal flow" {
+  render Main
+  expect "Count:0"
+  expect "Waiting"
+  click "Inc"
+  expect "Count:1"
+  click "Collect"
+  expect "Running"
+  reply Runtime.gc "freed 4MB"
+  expect "Done:freed 4MB"
+}
+"##;
+        // Custom port check (`web,garnet`) passes with zero diagnostics!
+        let diags = ports::check_source(full, &["web".into(), "garnet".into()]).expect("check_source");
+        assert!(diags.is_empty(), "unexpected diags: {:?}", diags);
+
+        // v2 ContractSpec includes enums, widgets, ports, stores, Bytes, Handle, Map!
+        let bundle = compile(full).expect("compile full");
+        let spec = codegen::build_contract_spec(&bundle);
+        assert_eq!(spec.spec_version, 2);
+        assert_eq!(spec.enums.len(), 1);
+        assert_eq!(spec.widgets.len(), 1);
+        assert_eq!(spec.ports.len(), 1);
+        assert_eq!(spec.stores.len(), 1);
+        assert_eq!(
+            spec.schemas[0].fields[1].ty,
+            codegen::TypeRef::Primitive { name: "Bytes".into() }
+        );
+        assert_eq!(
+            spec.schemas[0].fields[2].ty,
+            codegen::TypeRef::Primitive { name: "Handle".into() }
+        );
+        assert!(matches!(
+            spec.sources[0].queries[0].returns,
+            codegen::TypeRef::Map { .. }
+        ));
+
+        // Declarative `yuai test` runner executes all `test "..." { ... }` blocks!
+        let outcomes = test_runner::run_bundle_tests(&bundle);
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].passed, "{:?}", outcomes[0].error);
     }
 
     #[test]

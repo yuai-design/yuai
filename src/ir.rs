@@ -2,7 +2,7 @@ use crate::value::Value;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const BUNDLE_VERSION: u16 = 7;
+pub const BUNDLE_VERSION: u16 = 8;
 
 /// Built-in portable UI primitive names (rendered natively by each Output Driver).
 pub const PORTABLE_PRIMITIVES: &[&str] = &[
@@ -48,6 +48,12 @@ pub struct Bundle {
     #[serde(default)]
     pub enums: Vec<EnumDef>,
     #[serde(default)]
+    pub themes: Vec<ThemeDef>,
+    #[serde(default)]
+    pub styles: Vec<StyleDef>,
+    #[serde(default)]
+    pub stores: Vec<StoreDef>,
+    #[serde(default)]
     pub functions: Vec<FunDef>,
     #[serde(default)]
     pub widgets: Vec<WidgetDef>,
@@ -55,6 +61,8 @@ pub struct Bundle {
     pub ports: Vec<PortDef>,
     pub sources: Vec<SourceDef>,
     pub components: Vec<ComponentDef>,
+    #[serde(default)]
+    pub tests: Vec<TestDef>,
 }
 
 impl Bundle {
@@ -84,13 +92,27 @@ impl Bundle {
             .find(|p| p.name.eq_ignore_ascii_case(name))
     }
 
+    pub fn get_store(&self, name: &str) -> Option<&StoreDef> {
+        self.stores.iter().find(|s| s.name == name)
+    }
+
     pub fn find_style(&self, class_name: &str) -> Option<&StyleDef> {
+        if let Some(s) = self.styles.iter().find(|s| s.class_name == class_name) {
+            return Some(s);
+        }
         for c in &self.components {
             if let Some(s) = c.styles.iter().find(|s| s.class_name == class_name) {
                 return Some(s);
             }
         }
         None
+    }
+
+    pub fn resolve_style<'a>(&'a self, comp: &'a ComponentDef, name: &str) -> Option<&'a StyleDef> {
+        comp.styles
+            .iter()
+            .find(|s| s.name == name)
+            .or_else(|| self.styles.iter().find(|s| s.name == name))
     }
 
     pub fn manifest_json(&self) -> serde_json::Value {
@@ -129,6 +151,101 @@ pub struct FieldDef {
 pub struct EnumDef {
     pub name: String,
     pub variants: Vec<String>,
+}
+
+/// Design system theme tokens with optional `when target` overrides (e.g. `scheme(dark)`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ThemeDef {
+    pub tokens: BTreeMap<String, String>,
+    #[serde(default)]
+    pub rules: Vec<ThemeRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeRule {
+    pub predicate: TargetPredicate,
+    pub tokens: BTreeMap<String, String>,
+}
+
+/// Shared UI reactive store (`store Workspace { signal ...; fun ... }`), deterministic and serializable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreDef {
+    pub name: String,
+    pub signals: Vec<StateDecl>,
+    #[serde(default)]
+    pub derived: Vec<StateDecl>,
+    #[serde(default)]
+    pub actions: Vec<FunDef>,
+}
+
+/// Declarative first-class test block (`test "name" { ... }`) executed by `yuai test`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestDef {
+    pub name: String,
+    pub steps: Vec<TestStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TestStep {
+    Render {
+        component: String,
+        route: Option<String>,
+        target: Option<String>,
+    },
+    Expect {
+        text: String,
+    },
+    ExpectNot {
+        text: String,
+    },
+    ExpectRendersLte {
+        max: usize,
+    },
+    Click {
+        label: String,
+    },
+    Input {
+        label: String,
+        value: String,
+    },
+    Submit,
+    Shortcut {
+        spec: String,
+    },
+    Provide {
+        source: String,
+        query: String,
+        args: BTreeMap<String, Value>,
+        ok: bool,
+        value: Value,
+    },
+    Stream {
+        source: String,
+        stream: String,
+        args: BTreeMap<String, Value>,
+        value: Value,
+    },
+    Reply {
+        source: String,
+        command: String,
+        ok: bool,
+        value: Value,
+    },
+    Navigate {
+        path: String,
+    },
+}
+
+/// Higher-order pure list transformation kind (`.filter`, `.map`, `.sortBy`, `.sortByDesc`, `.find`, `.any`, `.all`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ListTransformKind {
+    Filter,
+    Map,
+    SortBy,
+    SortByDesc,
+    Find,
+    Any,
+    All,
 }
 
 /// Pure helper function (guaranteed side-effect free).
@@ -340,6 +457,29 @@ pub enum Op {
         name: String,
         arg_count: usize,
     },
+    ListTransform {
+        kind: ListTransformKind,
+        param: String,
+        body: Chunk,
+    },
+    LoadStoreSignal {
+        store: String,
+        field: String,
+    },
+    StoreStoreSignal {
+        store: String,
+        field: String,
+    },
+    StoreStoreSignalIndex {
+        store: String,
+        field: String,
+    },
+    CallStoreAction {
+        store: String,
+        action: String,
+        arg_count: usize,
+    },
+    LoadThemeToken(String),
     EmitEvent {
         event: String,
         arg_count: usize,
@@ -367,6 +507,10 @@ pub enum Op {
     },
     LoadRoutePath,
     LoadRouteParam(String),
+    NavigateRoute {
+        replace: bool,
+    },
+    MatchRoute,
     Pop,
 }
 
@@ -411,20 +555,6 @@ pub enum UiNode {
         events: Vec<EventBinding>,
         children: Vec<UiNode>,
     },
-    When {
-        source: String,
-        query: String,
-        args: Vec<(String, Chunk)>,
-        #[serde(default)]
-        stream_ops: Vec<StreamOp>,
-        pending: Vec<UiNode>,
-        failed_var: Option<String>,
-        failed: Vec<UiNode>,
-        stale_var: Option<String>,
-        stale: Vec<UiNode>,
-        ready_var: Option<String>,
-        ready: Vec<UiNode>,
-    },
     WhenValue {
         expr: Chunk,
         arms: Vec<(ValuePattern, Vec<UiNode>)>,
@@ -450,6 +580,10 @@ pub enum UiNode {
     },
     ComponentRef {
         name: String,
+        #[serde(default)]
+        style_ref: Option<StyleRef>,
+        #[serde(default)]
+        extra_styles: Vec<StyleRef>,
         props: Vec<(String, Chunk)>,
         #[serde(default)]
         events: Vec<EventBinding>,

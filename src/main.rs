@@ -54,6 +54,11 @@ enum Commands {
         #[arg(short, long)]
         write: bool,
     },
+    /// Run declarative `test "..." { ... }` blocks in a `.yuai` file or `.ybc` bundle
+    Test {
+        /// Path to .yuai source or .ybc bundle
+        input: PathBuf,
+    },
     /// Emit the language-agnostic Contract Spec JSON for external language libraries
     Spec {
         /// Path to .yuai source or .ybc bundle
@@ -215,8 +220,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::process::exit(1);
                 }
             } else {
-                let src = fs::read_to_string(&input)?;
-                let diags = ports::check_source(&src, &targets)?;
+                let diags = ports::check_file(&input, &targets)?;
                 if diags.is_empty() {
                     println!(
                         "OK: {} is compatible with targets [{}]",
@@ -255,6 +259,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for d in &res.unfixable {
                     eprint!("{}", d.format_pretty(&path_str));
                 }
+                std::process::exit(1);
+            }
+        }
+
+        Commands::Test { input } => {
+            let bundle = if input.extension().and_then(|s| s.to_str()) == Some("ybc") {
+                Bundle::from_bytes(&fs::read(&input)?)?
+            } else {
+                compile_file(&input)?
+            };
+            let outcomes = yuai::test_runner::run_bundle_tests(&bundle);
+            let mut failed = 0usize;
+            for o in &outcomes {
+                if o.passed {
+                    println!("  ok   {}", o.name);
+                } else {
+                    failed += 1;
+                    eprintln!("  FAIL {} — {}", o.name, o.error.as_deref().unwrap_or(""));
+                }
+            }
+            println!(
+                "\n{} passed, {} failed ({} total)",
+                outcomes.len() - failed,
+                failed,
+                outcomes.len()
+            );
+            if failed > 0 {
                 std::process::exit(1);
             }
         }

@@ -1,9 +1,9 @@
-use crate::ir::{Bundle, BundleRequires, ParamDef};
+use crate::ir::{Bundle, BundleRequires, EnumDef, ParamDef, PortDef};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-pub const CONTRACT_SPEC_VERSION: u16 = 1;
+pub const CONTRACT_SPEC_VERSION: u16 = 2;
 
 /// Language-agnostic, fully parsed Contract Spec JSON emitted by `yuai spec`.
 /// External language libraries (`yuai-js`, `yuai-crystal`, `yuai-swift`, `yuai-rust`, etc.)
@@ -14,7 +14,37 @@ pub struct ContractSpec {
     pub entry: String,
     pub requires: BundleRequires,
     pub schemas: Vec<SpecSchema>,
+    #[serde(default)]
+    pub enums: Vec<EnumDef>,
+    #[serde(default)]
+    pub widgets: Vec<SpecWidget>,
+    #[serde(default)]
+    pub ports: Vec<PortDef>,
+    #[serde(default)]
+    pub stores: Vec<SpecStore>,
     pub sources: Vec<SpecSource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpecWidget {
+    pub name: String,
+    pub properties: Vec<SpecParam>,
+    pub events: Vec<SpecEvent>,
+    pub has_fallback: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpecEvent {
+    pub name: String,
+    pub params: Vec<SpecParam>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpecStore {
+    pub name: String,
+    pub signals: Vec<SpecField>,
+    pub derived: Vec<SpecField>,
+    pub actions: Vec<SpecOperation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,8 +97,12 @@ pub enum TypeRef {
     Primitive { name: String },
     Schema { name: String },
     List { item: Box<TypeRef> },
+    Map { key: Box<TypeRef>, value: Box<TypeRef> },
     Option { item: Box<TypeRef> },
     Result { ok: Box<TypeRef>, err: Box<TypeRef> },
+    Signal { inner: Box<TypeRef> },
+    QueryState { item: Box<TypeRef> },
+    CommandState { ok: Box<TypeRef>, err: Box<TypeRef> },
 }
 
 /// Build the language-agnostic `ContractSpec` from a compiled `Bundle`.
@@ -84,6 +118,66 @@ pub fn build_contract_spec(bundle: &Bundle) -> ContractSpec {
                 .map(|f| SpecField {
                     name: f.name.clone(),
                     ty: parse_type_ref(&f.ty),
+                })
+                .collect(),
+        })
+        .collect();
+
+    let widgets = bundle
+        .widgets
+        .iter()
+        .map(|w| SpecWidget {
+            name: w.name.clone(),
+            properties: w
+                .properties
+                .iter()
+                .map(|p| SpecParam {
+                    name: p.name.clone(),
+                    ty: parse_type_ref(&p.ty),
+                    optional: p.default.is_some(),
+                    default: None,
+                })
+                .collect(),
+            events: w
+                .events
+                .iter()
+                .map(|e| SpecEvent {
+                    name: e.name.clone(),
+                    params: e.params.iter().map(to_spec_param).collect(),
+                })
+                .collect(),
+            has_fallback: !w.fallback.is_empty(),
+        })
+        .collect();
+
+    let stores = bundle
+        .stores
+        .iter()
+        .map(|st| SpecStore {
+            name: st.name.clone(),
+            signals: st
+                .signals
+                .iter()
+                .map(|s| SpecField {
+                    name: s.name.clone(),
+                    ty: parse_type_ref(&s.ty),
+                })
+                .collect(),
+            derived: st
+                .derived
+                .iter()
+                .map(|d| SpecField {
+                    name: d.name.clone(),
+                    ty: parse_type_ref(&d.ty),
+                })
+                .collect(),
+            actions: st
+                .actions
+                .iter()
+                .map(|a| SpecOperation {
+                    name: a.name.clone(),
+                    params: a.params.iter().map(to_spec_param).collect(),
+                    returns: parse_type_ref(&a.return_ty),
                 })
                 .collect(),
         })
@@ -130,6 +224,10 @@ pub fn build_contract_spec(bundle: &Bundle) -> ContractSpec {
         entry: bundle.entry.clone(),
         requires: bundle.requires.clone(),
         schemas,
+        enums: bundle.enums.clone(),
+        widgets,
+        ports: bundle.ports.clone(),
+        stores,
         sources,
     }
 }
@@ -179,6 +277,15 @@ pub fn parse_type_ref(raw: &str) -> TypeRef {
             item: Box::new(parse_type_ref(inner)),
         };
     }
+    if let Some(inner) = strip_generic(t, "Map") {
+        let parts = split_top_level_comma(inner);
+        let key = parts.first().copied().unwrap_or("String");
+        let value = parts.get(1).copied().unwrap_or("Any");
+        return TypeRef::Map {
+            key: Box::new(parse_type_ref(key)),
+            value: Box::new(parse_type_ref(value)),
+        };
+    }
     if let Some(inner) = strip_generic(t, "Option") {
         return TypeRef::Option {
             item: Box::new(parse_type_ref(inner)),
@@ -193,10 +300,31 @@ pub fn parse_type_ref(raw: &str) -> TypeRef {
             err: Box::new(parse_type_ref(err)),
         };
     }
+    if let Some(inner) = strip_generic(t, "Signal") {
+        return TypeRef::Signal {
+            inner: Box::new(parse_type_ref(inner)),
+        };
+    }
+    if let Some(inner) = strip_generic(t, "QueryState") {
+        return TypeRef::QueryState {
+            item: Box::new(parse_type_ref(inner)),
+        };
+    }
+    if let Some(inner) = strip_generic(t, "CommandState") {
+        let parts = split_top_level_comma(inner);
+        let ok = parts.first().copied().unwrap_or("Unit");
+        let err = parts.get(1).copied().unwrap_or("Any");
+        return TypeRef::CommandState {
+            ok: Box::new(parse_type_ref(ok)),
+            err: Box::new(parse_type_ref(err)),
+        };
+    }
     match t {
-        "ID" | "String" | "Int" | "Float" | "Bool" | "Unit" => TypeRef::Primitive {
-            name: t.to_string(),
-        },
+        "ID" | "String" | "Int" | "Float" | "Bool" | "Unit" | "Bytes" | "Handle" | "Any" => {
+            TypeRef::Primitive {
+                name: t.to_string(),
+            }
+        }
         other => TypeRef::Schema {
             name: other.to_string(),
         },

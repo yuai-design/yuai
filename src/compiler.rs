@@ -44,11 +44,15 @@ struct ParsedModule {
     targets: Vec<TargetDef>,
     schemas: Vec<SchemaDef>,
     enums: Vec<EnumDef>,
+    themes: Vec<ThemeDef>,
+    styles: Vec<StyleDef>,
+    stores: Vec<StoreDef>,
     functions: Vec<FunDef>,
     widgets: Vec<WidgetDef>,
     ports: Vec<PortDef>,
     sources: Vec<SourceDef>,
     components: Vec<ComponentDef>,
+    tests: Vec<TestDef>,
     entry_hint: Option<String>,
 }
 
@@ -113,6 +117,14 @@ fn compile_parsed_modules(
             global_symbols.insert(qualify(&e.name));
             ns_members.entry(pm.namespace.clone()).or_default().push(e.name.clone());
         }
+        for st in &pm.styles {
+            global_symbols.insert(qualify(&st.name));
+            ns_members.entry(pm.namespace.clone()).or_default().push(st.name.clone());
+        }
+        for st in &pm.stores {
+            global_symbols.insert(qualify(&st.name));
+            ns_members.entry(pm.namespace.clone()).or_default().push(st.name.clone());
+        }
         for f in &pm.functions {
             global_symbols.insert(qualify(&f.name));
             ns_members.entry(pm.namespace.clone()).or_default().push(f.name.clone());
@@ -138,11 +150,15 @@ fn compile_parsed_modules(
     let mut merged_targets = Vec::new();
     let mut merged_schemas = Vec::new();
     let mut merged_enums = Vec::new();
+    let mut merged_themes = Vec::new();
+    let mut merged_styles = Vec::new();
+    let mut merged_stores = Vec::new();
     let mut merged_functions = Vec::new();
     let mut merged_widgets = Vec::new();
     let mut merged_ports = Vec::new();
     let mut merged_sources = Vec::new();
     let mut merged_components = Vec::new();
+    let mut merged_tests = Vec::new();
     let mut entry_name = String::new();
 
     for (idx, pm) in parsed_mods.into_iter().enumerate() {
@@ -242,6 +258,30 @@ fn compile_parsed_modules(
             e.name = qualify_own(&e.name);
             merged_enums.push(e);
         }
+        for th in pm.themes {
+            merged_themes.push(th);
+        }
+        for mut st in pm.styles {
+            st.name = qualify_own(&st.name);
+            merged_styles.push(st);
+        }
+        for mut st in pm.stores {
+            st.name = qualify_own(&st.name);
+            for sig in &mut st.signals {
+                if let Some(d) = &mut sig.default {
+                    resolve_chunk_scopes(d, &scope);
+                }
+            }
+            for d in &mut st.derived {
+                if let Some(expr) = &mut d.default {
+                    resolve_chunk_scopes(expr, &scope);
+                }
+            }
+            for a in &mut st.actions {
+                resolve_chunk_scopes(&mut a.body, &scope);
+            }
+            merged_stores.push(st);
+        }
         for mut f in pm.functions {
             f.name = qualify_own(&f.name);
             resolve_chunk_scopes(&mut f.body, &scope);
@@ -282,6 +322,22 @@ fn compile_parsed_modules(
             resolve_ui_scopes(&mut c.render, &scope);
             merged_components.push(c);
         }
+        for mut t in pm.tests {
+            for step in &mut t.steps {
+                match step {
+                    TestStep::Render { component, .. } => {
+                        *component = resolve_name(component, &scope);
+                    }
+                    TestStep::Provide { source, .. }
+                    | TestStep::Stream { source, .. }
+                    | TestStep::Reply { source, .. } => {
+                        *source = resolve_name(source, &scope);
+                    }
+                    _ => {}
+                }
+            }
+            merged_tests.push(t);
+        }
     }
 
     if entry_name.is_empty() {
@@ -300,11 +356,15 @@ fn compile_parsed_modules(
         requires: BundleRequires::default(),
         schemas: merged_schemas,
         enums: merged_enums,
+        themes: merged_themes,
+        styles: merged_styles,
+        stores: merged_stores,
         functions: merged_functions,
         widgets: merged_widgets,
         ports: merged_ports,
         sources: merged_sources,
         components: merged_components,
+        tests: merged_tests,
     };
     resolve_source_calls(&mut bundle);
     bundle.requires = crate::ports::compute_requires(&bundle);
@@ -312,8 +372,10 @@ fn compile_parsed_modules(
     Ok(bundle)
 }
 
-/// Post-parse pass: rewrites `Op::InvokeCommand` into `Op::CreateDemand` when
-/// `source.member(...)` targets a declared `query` or `stream` (and has no `ok`/`err` handlers).
+/// Post-parse pass:
+/// 1. Rewrites `Op::InvokeCommand` into `Op::CreateDemand` when targeting a declared `query` or `stream`.
+/// 2. Rewrites `Op::InvokeCommand` into `Op::CallStoreAction` when targeting a declared `store` action.
+/// 3. Rewrites `[LoadVar(Store), GetField(f)]` into `Op::LoadStoreSignal` and `[LoadVar("theme"), GetField(t)]` into `Op::LoadThemeToken`.
 fn resolve_source_calls(bundle: &mut Bundle) {
     let demand_members: BTreeSet<(String, String)> = bundle
         .sources
@@ -325,63 +387,90 @@ fn resolve_source_calls(bundle: &mut Bundle) {
                 .map(move |q| (s.name.clone(), q.name.clone()))
         })
         .collect();
+    let store_names: BTreeSet<String> = bundle.stores.iter().map(|s| s.name.clone()).collect();
+    let store_actions: BTreeSet<(String, String)> = bundle
+        .stores
+        .iter()
+        .flat_map(|s| s.actions.iter().map(move |a| (s.name.clone(), a.name.clone())))
+        .collect();
 
+    for st in &mut bundle.stores {
+        for sig in &mut st.signals {
+            if let Some(ch) = &mut sig.default {
+                resolve_chunk_source_calls(ch, &demand_members, &store_names, &store_actions);
+            }
+        }
+        for d in &mut st.derived {
+            if let Some(ch) = &mut d.default {
+                resolve_chunk_source_calls(ch, &demand_members, &store_names, &store_actions);
+            }
+        }
+        for a in &mut st.actions {
+            resolve_chunk_source_calls(&mut a.body, &demand_members, &store_names, &store_actions);
+        }
+    }
     for f in &mut bundle.functions {
-        resolve_chunk_source_calls(&mut f.body, &demand_members);
+        resolve_chunk_source_calls(&mut f.body, &demand_members, &store_names, &store_actions);
     }
     for w in &mut bundle.widgets {
         for p in &mut w.properties {
             if let Some(c) = &mut p.default {
-                resolve_chunk_source_calls(c, &demand_members);
+                resolve_chunk_source_calls(c, &demand_members, &store_names, &store_actions);
             }
         }
-        resolve_ui_source_calls(&mut w.fallback, &demand_members);
+        resolve_ui_source_calls(&mut w.fallback, &demand_members, &store_names, &store_actions);
     }
     for c in &mut bundle.components {
         for p in &mut c.properties {
             if let Some(ch) = &mut p.default {
-                resolve_chunk_source_calls(ch, &demand_members);
+                resolve_chunk_source_calls(ch, &demand_members, &store_names, &store_actions);
             }
         }
         for s in &mut c.states {
             if let Some(ch) = &mut s.default {
-                resolve_chunk_source_calls(ch, &demand_members);
+                resolve_chunk_source_calls(ch, &demand_members, &store_names, &store_actions);
             }
         }
         for d in &mut c.derived {
             if let Some(ch) = &mut d.default {
-                resolve_chunk_source_calls(ch, &demand_members);
+                resolve_chunk_source_calls(ch, &demand_members, &store_names, &store_actions);
             }
         }
         for f in &mut c.functions {
-            resolve_chunk_source_calls(&mut f.body, &demand_members);
+            resolve_chunk_source_calls(&mut f.body, &demand_members, &store_names, &store_actions);
         }
         for st in &mut c.styles {
             for prop in &mut st.props {
                 if let StyleValue::Dynamic(ch) = &mut prop.value {
-                    resolve_chunk_source_calls(ch, &demand_members);
+                    resolve_chunk_source_calls(ch, &demand_members, &store_names, &store_actions);
                 }
             }
             for r in &mut st.rules {
                 for prop in &mut r.props {
                     if let StyleValue::Dynamic(ch) = &mut prop.value {
-                        resolve_chunk_source_calls(ch, &demand_members);
+                        resolve_chunk_source_calls(ch, &demand_members, &store_names, &store_actions);
                     }
                 }
             }
             for r in &mut st.state_rules {
                 for prop in &mut r.props {
                     if let StyleValue::Dynamic(ch) = &mut prop.value {
-                        resolve_chunk_source_calls(ch, &demand_members);
+                        resolve_chunk_source_calls(ch, &demand_members, &store_names, &store_actions);
                     }
                 }
             }
         }
-        resolve_ui_source_calls(&mut c.render, &demand_members);
+        resolve_ui_source_calls(&mut c.render, &demand_members, &store_names, &store_actions);
     }
 }
 
-fn resolve_chunk_source_calls(chunk: &mut Chunk, demand_members: &BTreeSet<(String, String)>) {
+fn resolve_chunk_source_calls(
+    chunk: &mut Chunk,
+    demand_members: &BTreeSet<(String, String)>,
+    store_names: &BTreeSet<String>,
+    store_actions: &BTreeSet<(String, String)>,
+) {
+    // First pass: rewrite single ops and recurse into nested chunks
     for op in &mut chunk.ops {
         match op {
             Op::InvokeCommand {
@@ -393,40 +482,85 @@ fn resolve_chunk_source_calls(chunk: &mut Chunk, demand_members: &BTreeSet<(Stri
                 ..
             } => {
                 if let Some(c) = ok_chunk {
-                    resolve_chunk_source_calls(c, demand_members);
+                    resolve_chunk_source_calls(c, demand_members, store_names, store_actions);
                 }
                 if let Some(c) = err_chunk {
-                    resolve_chunk_source_calls(c, demand_members);
+                    resolve_chunk_source_calls(c, demand_members, store_names, store_actions);
                 }
-                if ok_chunk.is_none()
-                    && err_chunk.is_none()
-                    && demand_members.contains(&(source.clone(), command.clone()))
-                {
-                    *op = Op::CreateDemand {
-                        source: source.clone(),
-                        query: command.clone(),
-                        arg_names: arg_names.clone(),
-                        stream_ops: Vec::new(),
-                    };
+                if ok_chunk.is_none() && err_chunk.is_none() {
+                    if demand_members.contains(&(source.clone(), command.clone())) {
+                        *op = Op::CreateDemand {
+                            source: source.clone(),
+                            query: command.clone(),
+                            arg_names: arg_names.clone(),
+                            stream_ops: Vec::new(),
+                        };
+                    } else if store_actions.contains(&(source.clone(), command.clone())) {
+                        *op = Op::CallStoreAction {
+                            store: source.clone(),
+                            action: command.clone(),
+                            arg_count: arg_names.len(),
+                        };
+                    }
                 }
             }
             Op::CreateDemand { stream_ops, .. } => {
                 for sop in stream_ops {
                     if let StreamOp::Fold { init, reducer, .. } = sop {
-                        resolve_chunk_source_calls(init, demand_members);
-                        resolve_chunk_source_calls(reducer, demand_members);
+                        resolve_chunk_source_calls(init, demand_members, store_names, store_actions);
+                        resolve_chunk_source_calls(reducer, demand_members, store_names, store_actions);
                     }
                 }
+            }
+            Op::ListTransform { body, .. } => {
+                resolve_chunk_source_calls(body, demand_members, store_names, store_actions);
             }
             _ => {}
         }
     }
+
+    // Second pass: peephole `[LoadVar(Store), GetField(f)]` -> `LoadStoreSignal`
+    // and `[LoadVar("theme"), GetField(tok)]` -> `LoadThemeToken` while adjusting jump targets!
+    let mut i = 0;
+    while i + 1 < chunk.ops.len() {
+        let replacement = match (&chunk.ops[i], &chunk.ops[i + 1]) {
+            (Op::LoadVar(name), Op::GetField(field)) if store_names.contains(name) => {
+                Some(Op::LoadStoreSignal {
+                    store: name.clone(),
+                    field: field.clone(),
+                })
+            }
+            (Op::LoadVar(name), Op::GetField(tok)) if name == "theme" => {
+                Some(Op::LoadThemeToken(tok.clone()))
+            }
+            _ => None,
+        };
+        if let Some(new_op) = replacement {
+            chunk.ops[i] = new_op;
+            chunk.ops.remove(i + 1);
+            // Fix up any Jump / JumpIfFalse targets past `i + 1`
+            for op in &mut chunk.ops {
+                match op {
+                    Op::Jump(t) | Op::JumpIfFalse(t) if *t > i + 1 => *t -= 1,
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
 }
 
-fn resolve_ui_source_calls(nodes: &mut [UiNode], demand_members: &BTreeSet<(String, String)>) {
+fn resolve_ui_source_calls(
+    nodes: &mut [UiNode],
+    demand_members: &BTreeSet<(String, String)>,
+    store_names: &BTreeSet<String>,
+    store_actions: &BTreeSet<(String, String)>,
+) {
     for node in nodes {
         match node {
-            UiNode::TextExpr(ch) => resolve_chunk_source_calls(ch, demand_members),
+            UiNode::TextExpr(ch) => {
+                resolve_chunk_source_calls(ch, demand_members, store_names, store_actions);
+            }
             UiNode::Element {
                 style_ref,
                 extra_styles,
@@ -437,54 +571,31 @@ fn resolve_ui_source_calls(nodes: &mut [UiNode], demand_members: &BTreeSet<(Stri
             } => {
                 for sref in style_ref.iter_mut().chain(extra_styles.iter_mut()) {
                     for arg in &mut sref.args {
-                        resolve_chunk_source_calls(arg, demand_members);
+                        resolve_chunk_source_calls(arg, demand_members, store_names, store_actions);
                     }
                 }
                 for a in attrs {
-                    resolve_chunk_source_calls(&mut a.value, demand_members);
+                    resolve_chunk_source_calls(&mut a.value, demand_members, store_names, store_actions);
                 }
                 for ev in events {
-                    resolve_chunk_source_calls(&mut ev.handler, demand_members);
+                    resolve_chunk_source_calls(&mut ev.handler, demand_members, store_names, store_actions);
                 }
-                resolve_ui_source_calls(children, demand_members);
-            }
-            UiNode::When {
-                args,
-                stream_ops,
-                pending,
-                failed,
-                stale,
-                ready,
-                ..
-            } => {
-                for (_, a) in args {
-                    resolve_chunk_source_calls(a, demand_members);
-                }
-                for sop in stream_ops {
-                    if let StreamOp::Fold { init, reducer, .. } = sop {
-                        resolve_chunk_source_calls(init, demand_members);
-                        resolve_chunk_source_calls(reducer, demand_members);
-                    }
-                }
-                resolve_ui_source_calls(pending, demand_members);
-                resolve_ui_source_calls(failed, demand_members);
-                resolve_ui_source_calls(stale, demand_members);
-                resolve_ui_source_calls(ready, demand_members);
+                resolve_ui_source_calls(children, demand_members, store_names, store_actions);
             }
             UiNode::WhenValue { expr, arms } => {
-                resolve_chunk_source_calls(expr, demand_members);
+                resolve_chunk_source_calls(expr, demand_members, store_names, store_actions);
                 for (_, body) in arms {
-                    resolve_ui_source_calls(body, demand_members);
+                    resolve_ui_source_calls(body, demand_members, store_names, store_actions);
                 }
             }
             UiNode::WhenTarget { arms } => {
                 for (_, body) in arms {
-                    resolve_ui_source_calls(body, demand_members);
+                    resolve_ui_source_calls(body, demand_members, store_names, store_actions);
                 }
             }
             UiNode::Let { value, body, .. } => {
-                resolve_chunk_source_calls(value, demand_members);
-                resolve_ui_source_calls(body, demand_members);
+                resolve_chunk_source_calls(value, demand_members, store_names, store_actions);
+                resolve_ui_source_calls(body, demand_members, store_names, store_actions);
             }
             UiNode::For {
                 list_expr,
@@ -492,41 +603,50 @@ fn resolve_ui_source_calls(nodes: &mut [UiNode], demand_members: &BTreeSet<(Stri
                 body,
                 ..
             } => {
-                resolve_chunk_source_calls(list_expr, demand_members);
+                resolve_chunk_source_calls(list_expr, demand_members, store_names, store_actions);
                 if let Some(k) = key_expr {
-                    resolve_chunk_source_calls(k, demand_members);
+                    resolve_chunk_source_calls(k, demand_members, store_names, store_actions);
                 }
-                resolve_ui_source_calls(body, demand_members);
+                resolve_ui_source_calls(body, demand_members, store_names, store_actions);
             }
             UiNode::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                resolve_chunk_source_calls(cond, demand_members);
-                resolve_ui_source_calls(then_branch, demand_members);
-                resolve_ui_source_calls(else_branch, demand_members);
+                resolve_chunk_source_calls(cond, demand_members, store_names, store_actions);
+                resolve_ui_source_calls(then_branch, demand_members, store_names, store_actions);
+                resolve_ui_source_calls(else_branch, demand_members, store_names, store_actions);
             }
             UiNode::ComponentRef {
+                style_ref,
+                extra_styles,
                 props,
                 events,
                 children,
                 ..
             } => {
+                for sref in style_ref.iter_mut().chain(extra_styles.iter_mut()) {
+                    for arg in &mut sref.args {
+                        resolve_chunk_source_calls(arg, demand_members, store_names, store_actions);
+                    }
+                }
                 for (_, p) in props {
-                    resolve_chunk_source_calls(p, demand_members);
+                    resolve_chunk_source_calls(p, demand_members, store_names, store_actions);
                 }
                 for ev in events {
-                    resolve_chunk_source_calls(&mut ev.handler, demand_members);
+                    resolve_chunk_source_calls(&mut ev.handler, demand_members, store_names, store_actions);
                 }
-                resolve_ui_source_calls(children, demand_members);
+                resolve_ui_source_calls(children, demand_members, store_names, store_actions);
             }
             UiNode::HostListener { events } => {
                 for ev in events {
-                    resolve_chunk_source_calls(&mut ev.handler, demand_members);
+                    resolve_chunk_source_calls(&mut ev.handler, demand_members, store_names, store_actions);
                 }
             }
-            UiNode::SlotFill { children, .. } => resolve_ui_source_calls(children, demand_members),
+            UiNode::SlotFill { children, .. } => {
+                resolve_ui_source_calls(children, demand_members, store_names, store_actions)
+            }
             UiNode::Slot { .. } | UiNode::TextStatic(_) => {}
         }
     }
@@ -613,6 +733,22 @@ fn resolve_chunk_scopes(chunk: &mut Chunk, scope: &std::collections::BTreeMap<St
                     }
                 }
             }
+            Op::ListTransform { body, .. } => {
+                resolve_chunk_scopes(body, scope);
+            }
+            Op::LoadStoreSignal { store, .. }
+            | Op::StoreStoreSignal { store, .. }
+            | Op::StoreStoreSignalIndex { store, .. }
+            | Op::CallStoreAction { store, .. } => {
+                *store = resolve_name(store, scope);
+            }
+            Op::LoadVar(name) => {
+                if name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+                    if let Some(resolved) = scope.get(name.as_str()) {
+                        *name = resolved.clone();
+                    }
+                }
+            }
             Op::CallFun { name, .. } => {
                 if let Some(resolved) = scope.get(name.as_str()) {
                     *name = resolved.clone();
@@ -628,11 +764,21 @@ fn resolve_ui_scopes(nodes: &mut [UiNode], scope: &std::collections::BTreeMap<St
         match node {
             UiNode::TextExpr(chunk) => resolve_chunk_scopes(chunk, scope),
             UiNode::Element {
+                style_ref,
+                extra_styles,
                 attrs,
                 events,
                 children,
                 ..
             } => {
+                for sref in style_ref.iter_mut().chain(extra_styles.iter_mut()) {
+                    if let Some(resolved) = scope.get(sref.name.as_str()) {
+                        sref.name = resolved.clone();
+                    }
+                    for arg in &mut sref.args {
+                        resolve_chunk_scopes(arg, scope);
+                    }
+                }
                 for a in attrs {
                     resolve_chunk_scopes(&mut a.value, scope);
                 }
@@ -640,31 +786,6 @@ fn resolve_ui_scopes(nodes: &mut [UiNode], scope: &std::collections::BTreeMap<St
                     resolve_chunk_scopes(&mut ev.handler, scope);
                 }
                 resolve_ui_scopes(children, scope);
-            }
-            UiNode::When {
-                source,
-                args,
-                stream_ops,
-                pending,
-                failed,
-                stale,
-                ready,
-                ..
-            } => {
-                *source = resolve_name(source, scope);
-                for (_, a) in args {
-                    resolve_chunk_scopes(a, scope);
-                }
-                for sop in stream_ops {
-                    if let StreamOp::Fold { init, reducer, .. } = sop {
-                        resolve_chunk_scopes(init, scope);
-                        resolve_chunk_scopes(reducer, scope);
-                    }
-                }
-                resolve_ui_scopes(pending, scope);
-                resolve_ui_scopes(failed, scope);
-                resolve_ui_scopes(stale, scope);
-                resolve_ui_scopes(ready, scope);
             }
             UiNode::WhenValue { expr, arms } => {
                 resolve_chunk_scopes(expr, scope);
@@ -704,11 +825,21 @@ fn resolve_ui_scopes(nodes: &mut [UiNode], scope: &std::collections::BTreeMap<St
             }
             UiNode::ComponentRef {
                 name,
+                style_ref,
+                extra_styles,
                 props,
                 events,
                 children,
             } => {
                 *name = resolve_name(name, scope);
+                for sref in style_ref.iter_mut().chain(extra_styles.iter_mut()) {
+                    if let Some(resolved) = scope.get(sref.name.as_str()) {
+                        sref.name = resolved.clone();
+                    }
+                    for arg in &mut sref.args {
+                        resolve_chunk_scopes(arg, scope);
+                    }
+                }
                 for (_, p) in props {
                     resolve_chunk_scopes(p, scope);
                 }
@@ -891,11 +1022,15 @@ impl<'a> Parser<'a> {
         let mut targets = Vec::new();
         let mut schemas = Vec::new();
         let mut enums = Vec::new();
+        let mut themes = Vec::new();
+        let mut styles = Vec::new();
+        let mut stores = Vec::new();
         let mut functions = Vec::new();
         let mut widgets = Vec::new();
         let mut ports = Vec::new();
         let mut sources = Vec::new();
         let mut components = Vec::new();
+        let mut tests = Vec::new();
         let mut sub_modules = Vec::new();
 
         loop {
@@ -923,11 +1058,22 @@ impl<'a> Parser<'a> {
                 "target" => targets.push(self.parse_target_def()?),
                 "schema" => schemas.push(self.parse_schema()?),
                 "enum" => enums.push(self.parse_enum()?),
+                "theme" => themes.push(self.parse_theme_def()?),
+                "style" => {
+                    let prefix = if ns.is_empty() {
+                        "shared".to_string()
+                    } else {
+                        ns.replace("::", "-")
+                    };
+                    styles.push(self.parse_style(&prefix)?);
+                }
+                "store" => stores.push(self.parse_store_def()?),
                 "fun" => functions.push(self.parse_fun_def()?),
                 "widget" => widgets.push(self.parse_widget_def()?),
                 "port" => ports.push(self.parse_port_def()?),
                 "source" => sources.push(self.parse_source()?),
                 "component" => components.push(self.parse_component()?),
+                "test" => tests.push(self.parse_test_def()?),
                 other => return self.err(format!("unexpected top-level keyword '{}'", other)),
             }
         }
@@ -944,15 +1090,323 @@ impl<'a> Parser<'a> {
             targets,
             schemas,
             enums,
+            themes,
+            styles,
+            stores,
             functions,
             widgets,
             ports,
             sources,
             components,
+            tests,
             entry_hint,
         }];
         out.extend(sub_modules);
         Ok(out)
+    }
+
+    fn parse_theme_def(&mut self) -> Result<ThemeDef, CompileError> {
+        self.expect_str("{")?;
+        let mut tokens = std::collections::BTreeMap::new();
+        let mut rules = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.consume_str("}") {
+                break;
+            }
+            let save = (self.pos, self.line, self.col);
+            if let Ok(kw) = self.parse_ident() {
+                if kw == "when" {
+                    let subj = self.parse_ident()?;
+                    if subj != "target" {
+                        return self.err(format!("expected 'when target' in theme, got 'when {}'", subj));
+                    }
+                    self.expect_str("{")?;
+                    loop {
+                        self.skip_ws();
+                        if self.consume_str("}") {
+                            break;
+                        }
+                        let predicate = self.parse_target_predicate()?;
+                        self.expect_str("=>")?;
+                        self.expect_str("{")?;
+                        let mut rule_tokens = std::collections::BTreeMap::new();
+                        loop {
+                            self.skip_ws();
+                            if self.consume_str("}") {
+                                break;
+                            }
+                            let k = self.parse_ident()?;
+                            self.expect_str(":")?;
+                            let v = self.parse_theme_value()?;
+                            let _ = self.consume_str(",");
+                            let _ = self.consume_str(";");
+                            rule_tokens.insert(k, v);
+                        }
+                        rules.push(ThemeRule {
+                            predicate,
+                            tokens: rule_tokens,
+                        });
+                    }
+                    continue;
+                }
+            }
+            self.pos = save.0;
+            self.line = save.1;
+            self.col = save.2;
+            let k = self.parse_ident()?;
+            self.expect_str(":")?;
+            let v = self.parse_theme_value()?;
+            let _ = self.consume_str(",");
+            let _ = self.consume_str(";");
+            tokens.insert(k, v);
+        }
+        Ok(ThemeDef { tokens, rules })
+    }
+
+    fn parse_theme_value(&mut self) -> Result<String, CompileError> {
+        self.skip_ws();
+        if self.peek_str("\"") {
+            self.parse_raw_string()
+        } else {
+            let start = self.pos;
+            while let Some(c) = self.peek() {
+                if c == '\n' || c == ';' || c == '}' || c == ',' {
+                    break;
+                }
+                self.advance();
+            }
+            Ok(self.src[start..self.pos].trim().to_string())
+        }
+    }
+
+    fn parse_store_def(&mut self) -> Result<StoreDef, CompileError> {
+        let name = self.parse_ident()?;
+        self.expect_str("{")?;
+        let mut signals = Vec::new();
+        let mut derived = Vec::new();
+        let mut actions = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.consume_str("}") {
+                break;
+            }
+            let kw = self.parse_ident()?;
+            match kw.as_str() {
+                "signal" => {
+                    let (decl, is_derived) = self.parse_signal_decl()?;
+                    if is_derived {
+                        derived.push(decl);
+                    } else {
+                        signals.push(decl);
+                    }
+                }
+                "state" => {
+                    signals.push(self.parse_state_decl()?);
+                }
+                "fun" => {
+                    actions.push(self.parse_fun_def()?);
+                }
+                other => return self.err(format!("unexpected item '{}' in store {}", other, name)),
+            }
+        }
+        Ok(StoreDef {
+            name,
+            signals,
+            derived,
+            actions,
+        })
+    }
+
+    fn parse_test_def(&mut self) -> Result<TestDef, CompileError> {
+        let name = self.parse_raw_string()?;
+        self.expect_str("{")?;
+        let mut steps = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.consume_str("}") {
+                break;
+            }
+            let kw = self.parse_ident()?;
+            match kw.as_str() {
+                "render" => {
+                    let mut component = self.parse_ident()?;
+                    while self.consume_str("::") {
+                        component = format!("{}::{}", component, self.parse_ident()?);
+                    }
+                    let mut route = None;
+                    let mut target = None;
+                    loop {
+                        let save = (self.pos, self.line, self.col);
+                        if let Ok(opt) = self.parse_ident() {
+                            if opt == "route" {
+                                route = Some(self.parse_raw_string()?);
+                                continue;
+                            } else if opt == "target" {
+                                target = Some(self.parse_ident()?);
+                                continue;
+                            }
+                        }
+                        self.pos = save.0;
+                        self.line = save.1;
+                        self.col = save.2;
+                        break;
+                    }
+                    steps.push(TestStep::Render {
+                        component,
+                        route,
+                        target,
+                    });
+                }
+                "expect" => {
+                    let text = self.parse_raw_string()?;
+                    steps.push(TestStep::Expect { text });
+                }
+                "expect_not" => {
+                    let text = self.parse_raw_string()?;
+                    steps.push(TestStep::ExpectNot { text });
+                }
+                "expect_renders" => {
+                    self.expect_str("<=")?;
+                    let max = self.parse_u32_px()? as usize;
+                    steps.push(TestStep::ExpectRendersLte { max });
+                }
+                "click" => {
+                    let label = self.parse_raw_string()?;
+                    steps.push(TestStep::Click { label });
+                }
+                "input" => {
+                    let label = self.parse_raw_string()?;
+                    let value = self.parse_raw_string()?;
+                    steps.push(TestStep::Input { label, value });
+                }
+                "submit" => steps.push(TestStep::Submit),
+                "shortcut" => {
+                    let spec = self.parse_raw_string()?;
+                    steps.push(TestStep::Shortcut { spec });
+                }
+                "provide" | "provide_err" => {
+                    let ok = kw == "provide";
+                    let source = self.parse_ident()?;
+                    self.expect_str(".")?;
+                    let query = self.parse_ident()?;
+                    let args = if self.peek_ws_char() == Some('(') {
+                        self.parse_test_named_values()?
+                    } else {
+                        std::collections::BTreeMap::new()
+                    };
+                    let value = self.parse_test_value()?;
+                    steps.push(TestStep::Provide {
+                        source,
+                        query,
+                        args,
+                        ok,
+                        value,
+                    });
+                }
+                "stream" => {
+                    let source = self.parse_ident()?;
+                    self.expect_str(".")?;
+                    let stream = self.parse_ident()?;
+                    let args = if self.peek_ws_char() == Some('(') {
+                        self.parse_test_named_values()?
+                    } else {
+                        std::collections::BTreeMap::new()
+                    };
+                    let value = self.parse_test_value()?;
+                    steps.push(TestStep::Stream {
+                        source,
+                        stream,
+                        args,
+                        value,
+                    });
+                }
+                "reply" | "reply_err" => {
+                    let ok = kw == "reply";
+                    let source = self.parse_ident()?;
+                    self.expect_str(".")?;
+                    let command = self.parse_ident()?;
+                    let value = self.parse_test_value()?;
+                    steps.push(TestStep::Reply {
+                        source,
+                        command,
+                        ok,
+                        value,
+                    });
+                }
+                "navigate" => {
+                    let path = self.parse_raw_string()?;
+                    steps.push(TestStep::Navigate { path });
+                }
+                other => return self.err(format!("unknown test step '{}'", other)),
+            }
+            let _ = self.consume_str(";");
+        }
+        Ok(TestDef { name, steps })
+    }
+
+    fn parse_test_named_values(
+        &mut self,
+    ) -> Result<std::collections::BTreeMap<String, Value>, CompileError> {
+        self.expect_str("(")?;
+        let mut map = std::collections::BTreeMap::new();
+        loop {
+            self.skip_ws();
+            if self.consume_str(")") {
+                break;
+            }
+            let k = self.parse_ident()?;
+            self.expect_str(":")?;
+            let v = self.parse_test_value()?;
+            map.insert(k, v);
+            if !self.consume_str(",") {
+                self.expect_str(")")?;
+                break;
+            }
+        }
+        Ok(map)
+    }
+
+    fn parse_test_value(&mut self) -> Result<Value, CompileError> {
+        self.skip_ws();
+        if self.consume_str("[") {
+            let mut items = Vec::new();
+            loop {
+                self.skip_ws();
+                if self.consume_str("]") {
+                    break;
+                }
+                items.push(self.parse_test_value()?);
+                if !self.consume_str(",") {
+                    self.expect_str("]")?;
+                    break;
+                }
+            }
+            return Ok(Value::List(items));
+        }
+        if self.consume_str("{") {
+            let mut map = std::collections::BTreeMap::new();
+            loop {
+                self.skip_ws();
+                if self.consume_str("}") {
+                    break;
+                }
+                let k = if self.peek_str("\"") {
+                    self.parse_raw_string()?
+                } else {
+                    self.parse_ident()?
+                };
+                self.expect_str(":")?;
+                let v = self.parse_test_value()?;
+                map.insert(k, v);
+                if !self.consume_str(",") {
+                    self.expect_str("}")?;
+                    break;
+                }
+            }
+            return Ok(Value::Map(map));
+        }
+        self.parse_literal_value()
     }
 
     fn parse_enum(&mut self) -> Result<EnumDef, CompileError> {
@@ -1887,6 +2341,8 @@ impl<'a> Parser<'a> {
             if is_component {
                 return Ok(UiNode::ComponentRef {
                     name: tag,
+                    style_ref,
+                    extra_styles,
                     props,
                     events,
                     children: Vec::new(),
@@ -1926,6 +2382,8 @@ impl<'a> Parser<'a> {
         } else if is_component {
             Ok(UiNode::ComponentRef {
                 name: tag,
+                style_ref,
+                extra_styles,
                 props,
                 events,
                 children,
@@ -1975,11 +2433,13 @@ impl<'a> Parser<'a> {
                 break;
             }
             if stmt_count > 0 {
-                // Pop previous statement's unused value (unless it was StoreState/StoreStateIndex/StoreLocal/EmitEvent)
+                // Pop previous statement's unused value (unless it was StoreState/StoreStateIndex/StoreStoreSignal/StoreLocal/EmitEvent)
                 if !matches!(
                     combined.ops.last(),
                     Some(Op::StoreState(_))
                         | Some(Op::StoreStateIndex(_))
+                        | Some(Op::StoreStoreSignal { .. })
+                        | Some(Op::StoreStoreSignalIndex { .. })
                         | Some(Op::StoreLocal(_))
                         | Some(Op::EmitEvent { .. })
                 ) {
@@ -2010,6 +2470,16 @@ impl<'a> Parser<'a> {
                 self.expect_str("=")?;
                 let mut chunk = self.parse_expr_chunk()?;
                 chunk.ops.push(Op::StoreLocal(var_name));
+                return Ok(chunk);
+            }
+            if kw == "if" {
+                let mut chunk = Chunk::default();
+                self.compile_if_expr(&mut chunk)?;
+                return Ok(chunk);
+            }
+            if kw == "when" {
+                let mut chunk = Chunk::default();
+                self.compile_when_expr(&mut chunk)?;
                 return Ok(chunk);
             }
             if kw == "emit" {
@@ -2045,6 +2515,53 @@ impl<'a> Parser<'a> {
                 return Ok(chunk);
             }
             self.skip_ws();
+            // Store signal assignment: `Store.field = expr` or `Store.field[key] = expr`
+            if kw.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) && self.peek_str(".") {
+                let save_st = (self.pos, self.line, self.col);
+                self.advance();
+                if let Ok(field) = self.parse_ident() {
+                    self.skip_ws();
+                    if self.peek_str("[") {
+                        let save_idx = (self.pos, self.line, self.col);
+                        self.advance();
+                        if let Ok(mut key_chunk) = self.parse_expr_chunk() {
+                            if self.consume_str("]") {
+                                self.skip_ws();
+                                if self.peek_str("=") && !self.peek_str("==") && !self.peek_str("=>")
+                                {
+                                    self.advance();
+                                    let mut val_chunk = self.parse_expr_chunk()?;
+                                    let offset = key_chunk.ops.len();
+                                    for op in &mut val_chunk.ops {
+                                        match op {
+                                            Op::Jump(t) | Op::JumpIfFalse(t) => *t += offset,
+                                            _ => {}
+                                        }
+                                    }
+                                    key_chunk.ops.append(&mut val_chunk.ops);
+                                    key_chunk.ops.push(Op::StoreStoreSignalIndex {
+                                        store: kw,
+                                        field,
+                                    });
+                                    return Ok(key_chunk);
+                                }
+                            }
+                        }
+                        self.pos = save_idx.0;
+                        self.line = save_idx.1;
+                        self.col = save_idx.2;
+                    }
+                    if self.peek_str("=") && !self.peek_str("==") && !self.peek_str("=>") {
+                        self.advance();
+                        let mut chunk = self.parse_expr_chunk()?;
+                        chunk.ops.push(Op::StoreStoreSignal { store: kw, field });
+                        return Ok(chunk);
+                    }
+                }
+                self.pos = save_st.0;
+                self.line = save_st.1;
+                self.col = save_st.2;
+            }
             if self.peek_str("[") {
                 let save_idx = (self.pos, self.line, self.col);
                 self.advance();
@@ -2082,6 +2599,183 @@ impl<'a> Parser<'a> {
         self.line = save.1;
         self.col = save.2;
         self.parse_expr_chunk()
+    }
+
+    fn append_chunk(dst: &mut Chunk, mut src: Chunk) {
+        let offset = dst.ops.len();
+        for op in &mut src.ops {
+            match op {
+                Op::Jump(t) | Op::JumpIfFalse(t) => *t += offset,
+                _ => {}
+            }
+        }
+        dst.ops.append(&mut src.ops);
+    }
+
+    /// Compiles `if cond { block } [else if ... | else { block }]` into a balanced value-producing expression/statement.
+    fn compile_if_expr(&mut self, chunk: &mut Chunk) -> Result<(), CompileError> {
+        let cond = self.parse_expr_chunk()?;
+        Self::append_chunk(chunk, cond);
+        let jmp_false = chunk.ops.len();
+        chunk.ops.push(Op::JumpIfFalse(0));
+
+        self.expect_str("{")?;
+        let then_blk = self.parse_block_chunk()?;
+        self.expect_str("}")?;
+        if then_blk.ops.is_empty() {
+            chunk.ops.push(Op::PushConst(Value::Null));
+        } else {
+            let needs_null = matches!(
+                then_blk.ops.last(),
+                Some(Op::StoreLocal(_)) | Some(Op::EmitEvent { .. })
+            );
+            Self::append_chunk(chunk, then_blk);
+            if needs_null {
+                chunk.ops.push(Op::PushConst(Value::Null));
+            }
+        }
+
+        let jmp_end = chunk.ops.len();
+        chunk.ops.push(Op::Jump(0));
+        let else_start = chunk.ops.len();
+        chunk.ops[jmp_false] = Op::JumpIfFalse(else_start);
+
+        let save_else = (self.pos, self.line, self.col);
+        if let Ok(kw) = self.parse_ident() {
+            if kw == "else" {
+                let save_if = (self.pos, self.line, self.col);
+                if let Ok(next_kw) = self.parse_ident() {
+                    if next_kw == "if" {
+                        self.compile_if_expr(chunk)?;
+                        let end = chunk.ops.len();
+                        chunk.ops[jmp_end] = Op::Jump(end);
+                        return Ok(());
+                    }
+                }
+                self.pos = save_if.0;
+                self.line = save_if.1;
+                self.col = save_if.2;
+                self.expect_str("{")?;
+                let else_blk = self.parse_block_chunk()?;
+                self.expect_str("}")?;
+                if else_blk.ops.is_empty() {
+                    chunk.ops.push(Op::PushConst(Value::Null));
+                } else {
+                    let needs_null = matches!(
+                        else_blk.ops.last(),
+                        Some(Op::StoreLocal(_)) | Some(Op::EmitEvent { .. })
+                    );
+                    Self::append_chunk(chunk, else_blk);
+                    if needs_null {
+                        chunk.ops.push(Op::PushConst(Value::Null));
+                    }
+                }
+                let end = chunk.ops.len();
+                chunk.ops[jmp_end] = Op::Jump(end);
+                return Ok(());
+            }
+        }
+        self.pos = save_else.0;
+        self.line = save_else.1;
+        self.col = save_else.2;
+        chunk.ops.push(Op::PushConst(Value::Null));
+        let end = chunk.ops.len();
+        chunk.ops[jmp_end] = Op::Jump(end);
+        Ok(())
+    }
+
+    /// Compiles `when expr { pat => expr_or_block ... }` inside pure `fun`s or event handlers.
+    fn compile_when_expr(&mut self, chunk: &mut Chunk) -> Result<(), CompileError> {
+        let subj = self.parse_expr_chunk()?;
+        let tmp_name = format!("__when_{}", self.pos);
+        Self::append_chunk(chunk, subj);
+        chunk.ops.push(Op::StoreLocal(tmp_name.clone()));
+
+        self.expect_str("{")?;
+        let mut end_jumps = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.consume_str("}") {
+                break;
+            }
+            let pat = self.parse_value_pattern()?;
+            self.expect_str("=>")?;
+            let body = if self.consume_str("{") {
+                let c = self.parse_block_chunk()?;
+                self.expect_str("}")?;
+                c
+            } else {
+                self.parse_single_statement()?
+            };
+            let _ = self.consume_str(",");
+            let _ = self.consume_str(";");
+
+            match pat {
+                ValuePattern::Wildcard => {
+                    if body.ops.is_empty() {
+                        chunk.ops.push(Op::PushConst(Value::Null));
+                    } else {
+                        Self::append_chunk(chunk, body);
+                    }
+                    end_jumps.push(chunk.ops.len());
+                    chunk.ops.push(Op::Jump(0));
+                }
+                ValuePattern::Literal(lit) => {
+                    chunk.ops.push(Op::LoadVar(tmp_name.clone()));
+                    chunk.ops.push(Op::PushConst(lit));
+                    chunk.ops.push(Op::Eq);
+                    let jmp_next = chunk.ops.len();
+                    chunk.ops.push(Op::JumpIfFalse(0));
+                    if body.ops.is_empty() {
+                        chunk.ops.push(Op::PushConst(Value::Null));
+                    } else {
+                        Self::append_chunk(chunk, body);
+                    }
+                    end_jumps.push(chunk.ops.len());
+                    chunk.ops.push(Op::Jump(0));
+                    let next_ip = chunk.ops.len();
+                    chunk.ops[jmp_next] = Op::JumpIfFalse(next_ip);
+                }
+                ValuePattern::Variant { name, binding } => {
+                    // Matches either enum/string `tmp == name` OR Signal `tmp.state == name`
+                    chunk.ops.push(Op::LoadVar(tmp_name.clone()));
+                    chunk.ops.push(Op::PushConst(Value::String(name.clone())));
+                    chunk.ops.push(Op::Eq);
+                    chunk.ops.push(Op::LoadVar(tmp_name.clone()));
+                    chunk.ops.push(Op::GetField("state".into()));
+                    chunk.ops.push(Op::PushConst(Value::String(name.clone())));
+                    chunk.ops.push(Op::Eq);
+                    chunk.ops.push(Op::Or);
+                    let jmp_next = chunk.ops.len();
+                    chunk.ops.push(Op::JumpIfFalse(0));
+                    if let Some(var) = binding {
+                        chunk.ops.push(Op::LoadVar(tmp_name.clone()));
+                        if name == "Failed" {
+                            chunk.ops.push(Op::GetField("error".into()));
+                        } else {
+                            chunk.ops.push(Op::GetField("value".into()));
+                        }
+                        chunk.ops.push(Op::StoreLocal(var));
+                    }
+                    if body.ops.is_empty() {
+                        chunk.ops.push(Op::PushConst(Value::Null));
+                    } else {
+                        Self::append_chunk(chunk, body);
+                    }
+                    end_jumps.push(chunk.ops.len());
+                    chunk.ops.push(Op::Jump(0));
+                    let next_ip = chunk.ops.len();
+                    chunk.ops[jmp_next] = Op::JumpIfFalse(next_ip);
+                }
+            }
+        }
+        // Fallback null if no arm matched
+        chunk.ops.push(Op::PushConst(Value::Null));
+        let end = chunk.ops.len();
+        for j in end_jumps {
+            chunk.ops[j] = Op::Jump(end);
+        }
+        Ok(())
     }
 
     fn parse_brace_ui(&mut self) -> Result<UiNode, CompileError> {
@@ -2141,33 +2835,16 @@ impl<'a> Parser<'a> {
                     }
                     let pred = self.parse_target_predicate()?;
                     self.expect_str("=>")?;
-                    let body_node = self.parse_ui_node()?;
-                    arms.push((pred, vec![body_node]));
+                    let body = self.parse_when_arm_body()?;
+                    arms.push((pred, body));
                 }
                 return Ok(UiNode::WhenTarget { arms });
             }
-
-            // Check for inline `Source.query(args...).window(N) { ... }`
-            if first != "Route"
-                && first
-                    .chars()
-                    .next()
-                    .map(|c| c.is_uppercase())
-                    .unwrap_or(false)
-                && self.consume_str(".")
-            {
-                let member = self.parse_ident()?;
-                self.skip_ws();
-                if self.peek_str("(") {
-                    let args = self.parse_named_args()?;
-                    let stream_ops = self.parse_stream_combinators()?;
-                    self.expect_str("{")?;
-                    return self.parse_when_query_arms(first, member, args, stream_ops);
-                }
-            }
         }
 
-        // General value / enum `when expr { Pattern => <Node> ... }`
+        // Unified `when expr { Pattern => <Node> | { <Node>... } ... }`
+        // Covers queries/streams (`when Source.query(...)`), command signals (`when gc`),
+        // derived signals (`when cpu`), store signals, enums, and primitive values!
         self.pos = save_all.0;
         self.line = save_all.1;
         self.col = save_all.2;
@@ -2181,10 +2858,30 @@ impl<'a> Parser<'a> {
             }
             let pat = self.parse_value_pattern()?;
             self.expect_str("=>")?;
-            let body_node = self.parse_ui_node()?;
-            arms.push((pat, vec![body_node]));
+            let body = self.parse_when_arm_body()?;
+            arms.push((pat, body));
         }
         Ok(UiNode::WhenValue { expr, arms })
+    }
+
+    /// Parses either a single UI node or a multi-node fragment block `{ <A/> <B/> }` in a `when` arm.
+    fn parse_when_arm_body(&mut self) -> Result<Vec<UiNode>, CompileError> {
+        self.skip_ws();
+        if self.peek_str("{") {
+            let save = (self.pos, self.line, self.col);
+            self.advance();
+            self.skip_ws();
+            let is_block = matches!(self.peek(), Some('<') | Some('"') | Some('}'));
+            if is_block {
+                let nodes = self.parse_ui_nodes_until("}")?;
+                self.expect_str("}")?;
+                return Ok(nodes);
+            }
+            self.pos = save.0;
+            self.line = save.1;
+            self.col = save.2;
+        }
+        Ok(vec![self.parse_ui_node()?])
     }
 
     fn parse_value_pattern(&mut self) -> Result<ValuePattern, CompileError> {
@@ -2287,69 +2984,6 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(ops)
-    }
-
-    fn parse_when_query_arms(
-        &mut self,
-        source: String,
-        query: String,
-        args: Vec<(String, Chunk)>,
-        stream_ops: Vec<StreamOp>,
-    ) -> Result<UiNode, CompileError> {
-        let mut pending = Vec::new();
-        let mut failed_var = None;
-        let mut failed = Vec::new();
-        let mut stale_var = None;
-        let mut stale = Vec::new();
-        let mut ready_var = None;
-        let mut ready = Vec::new();
-
-        loop {
-            self.skip_ws();
-            if self.consume_str("}") {
-                break;
-            }
-            let arm = self.parse_ident()?;
-            let binding = if self.consume_str("(") {
-                let v = self.parse_ident()?;
-                self.expect_str(")")?;
-                Some(v)
-            } else {
-                None
-            };
-            self.expect_str("=>")?;
-            let body_node = self.parse_ui_node()?;
-            match arm.as_str() {
-                "Pending" => pending = vec![body_node],
-                "Failed" => {
-                    failed_var = binding;
-                    failed = vec![body_node];
-                }
-                "Stale" => {
-                    stale_var = binding;
-                    stale = vec![body_node];
-                }
-                "Ready" => {
-                    ready_var = binding;
-                    ready = vec![body_node];
-                }
-                other => return self.err(format!("unknown when branch '{}'", other)),
-            }
-        }
-
-        Ok(UiNode::When {
-            source,
-            query,
-            args,
-            stream_ops,
-            pending,
-            failed_var,
-            failed,
-            stale_var,
-            stale,
-            ready_var,
-            ready,
-        })
     }
 
     fn parse_for(&mut self) -> Result<UiNode, CompileError> {
@@ -2589,6 +3223,18 @@ impl<'a> Parser<'a> {
                     let pname = self.parse_ident()?;
                     chunk.ops.push(Op::LoadRouteParam(pname));
                     parsed_special = true;
+                } else if (member == "go" || member == "replace" || member == "matches")
+                    && self.consume_str("(")
+                {
+                    self.compile_ternary(chunk)?;
+                    self.expect_str(")")?;
+                    match member.as_str() {
+                        "go" => chunk.ops.push(Op::NavigateRoute { replace: false }),
+                        "replace" => chunk.ops.push(Op::NavigateRoute { replace: true }),
+                        "matches" => chunk.ops.push(Op::MatchRoute),
+                        _ => unreachable!(),
+                    }
+                    parsed_special = true;
                 }
             } else if first
                 .chars()
@@ -2600,104 +3246,131 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let member = self.parse_ident()?;
                 if self.peek_ws_char() == Some('(') {
-                    let args = self.parse_named_args()?;
-                    let mut arg_names = Vec::with_capacity(args.len());
-                    for (name, mut arg_chunk) in args {
-                        arg_names.push(name);
-                        let offset = chunk.ops.len();
-                        for op in &mut arg_chunk.ops {
-                            match op {
-                                Op::Jump(t) | Op::JumpIfFalse(t) => *t += offset,
-                                _ => {}
+                    // Try named args `Source.op(k: v, ...)` first; fall back to positional `Store.action(v1, v2)`
+                    let save_args = (self.pos, self.line, self.col);
+                    if let Ok(args) = self.parse_named_args() {
+                        let mut arg_names = Vec::with_capacity(args.len());
+                        for (name, mut arg_chunk) in args {
+                            arg_names.push(name);
+                            let offset = chunk.ops.len();
+                            for op in &mut arg_chunk.ops {
+                                match op {
+                                    Op::Jump(t) | Op::JumpIfFalse(t) => *t += offset,
+                                    _ => {}
+                                }
                             }
+                            chunk.ops.append(&mut arg_chunk.ops);
                         }
-                        chunk.ops.append(&mut arg_chunk.ops);
-                    }
 
-                    // Check for chained stream combinators (`.latest()`, `.collect()`, `.window(N)`, `.keyed(...)`, `.fold(...)`)
-                    let stream_ops = self.parse_stream_combinators()?;
-                    if !stream_ops.is_empty() {
-                        chunk.ops.push(Op::CreateDemand {
-                            source: first,
-                            query: member,
-                            arg_names,
-                            stream_ops,
-                        });
-                        parsed_special = true;
-                    } else {
-                        // Optional inline `{ ok(v) => { ... } err(e) => { ... } }` completion handlers
-                        let mut ok_var = None;
-                        let mut ok_chunk = None;
-                        let mut err_var = None;
-                        let mut err_chunk = None;
-                        if self.peek_ws_char() == Some('{') {
-                            let save_blk = (self.pos, self.line, self.col);
-                            self.expect_str("{")?;
-                            let save_kw = (self.pos, self.line, self.col);
-                            if let Ok(first_kw) = self.parse_ident() {
-                                if first_kw == "ok" || first_kw == "err" {
-                                    self.pos = save_kw.0;
-                                    self.line = save_kw.1;
-                                    self.col = save_kw.2;
-                                    loop {
-                                        self.skip_ws();
-                                        if self.consume_str("}") {
-                                            break;
+                        let stream_ops = self.parse_stream_combinators()?;
+                        if !stream_ops.is_empty() {
+                            chunk.ops.push(Op::CreateDemand {
+                                source: first,
+                                query: member,
+                                arg_names,
+                                stream_ops,
+                            });
+                            parsed_special = true;
+                        } else {
+                            // Optional inline `{ ok(v) => { ... } err(e) => { ... } }` completion handlers
+                            let mut ok_var = None;
+                            let mut ok_chunk = None;
+                            let mut err_var = None;
+                            let mut err_chunk = None;
+                            if self.peek_ws_char() == Some('{') {
+                                let save_blk = (self.pos, self.line, self.col);
+                                self.expect_str("{")?;
+                                let save_kw = (self.pos, self.line, self.col);
+                                if let Ok(first_kw) = self.parse_ident() {
+                                    if first_kw == "ok" || first_kw == "err" {
+                                        self.pos = save_kw.0;
+                                        self.line = save_kw.1;
+                                        self.col = save_kw.2;
+                                        loop {
+                                            self.skip_ws();
+                                            if self.consume_str("}") {
+                                                break;
+                                            }
+                                            let arm = self.parse_ident()?;
+                                            let bind = if self.consume_str("(") {
+                                                let v = self.parse_ident()?;
+                                                self.expect_str(")")?;
+                                                Some(v)
+                                            } else {
+                                                None
+                                            };
+                                            self.expect_str("=>")?;
+                                            let body = if self.consume_str("{") {
+                                                let c = self.parse_block_chunk()?;
+                                                self.expect_str("}")?;
+                                                c
+                                            } else {
+                                                self.parse_single_statement()?
+                                            };
+                                            let _ = self.consume_str(",");
+                                            let _ = self.consume_str(";");
+                                            match arm.as_str() {
+                                                "ok" => {
+                                                    ok_var = bind;
+                                                    ok_chunk = Some(body);
+                                                }
+                                                "err" => {
+                                                    err_var = bind;
+                                                    err_chunk = Some(body);
+                                                }
+                                                other => {
+                                                    return self.err(format!(
+                                                        "expected 'ok' or 'err' in command handler, got '{}'",
+                                                        other
+                                                    ))
+                                                }
+                                            }
                                         }
-                                        let arm = self.parse_ident()?;
-                                        let bind = if self.consume_str("(") {
-                                            let v = self.parse_ident()?;
-                                            self.expect_str(")")?;
-                                            Some(v)
-                                        } else {
-                                            None
-                                        };
-                                        self.expect_str("=>")?;
-                                        let body = if self.consume_str("{") {
-                                            let c = self.parse_block_chunk()?;
-                                            self.expect_str("}")?;
-                                            c
-                                        } else {
-                                            self.parse_single_statement()?
-                                        };
-                                        let _ = self.consume_str(",");
-                                        let _ = self.consume_str(";");
-                                        match arm.as_str() {
-                                            "ok" => {
-                                                ok_var = bind;
-                                                ok_chunk = Some(body);
-                                            }
-                                            "err" => {
-                                                err_var = bind;
-                                                err_chunk = Some(body);
-                                            }
-                                            other => {
-                                                return self.err(format!(
-                                                    "expected 'ok' or 'err' in command handler, got '{}'",
-                                                    other
-                                                ))
-                                            }
-                                        }
+                                    } else {
+                                        self.pos = save_blk.0;
+                                        self.line = save_blk.1;
+                                        self.col = save_blk.2;
                                     }
                                 } else {
                                     self.pos = save_blk.0;
                                     self.line = save_blk.1;
                                     self.col = save_blk.2;
                                 }
-                            } else {
-                                self.pos = save_blk.0;
-                                self.line = save_blk.1;
-                                self.col = save_blk.2;
+                            }
+                            chunk.ops.push(Op::InvokeCommand {
+                                source: first,
+                                command: member,
+                                arg_names,
+                                ok_var,
+                                ok_chunk,
+                                err_var,
+                                err_chunk,
+                            });
+                            parsed_special = true;
+                        }
+                    } else {
+                        // Positional store action call: `Workspace.select(9)`
+                        self.pos = save_args.0;
+                        self.line = save_args.1;
+                        self.col = save_args.2;
+                        self.expect_str("(")?;
+                        let mut arg_count = 0usize;
+                        loop {
+                            self.skip_ws();
+                            if self.consume_str(")") {
+                                break;
+                            }
+                            self.compile_ternary(chunk)?;
+                            arg_count += 1;
+                            if !self.consume_str(",") {
+                                self.expect_str(")")?;
+                                break;
                             }
                         }
-                        chunk.ops.push(Op::InvokeCommand {
-                            source: first,
-                            command: member,
-                            arg_names,
-                            ok_var,
-                            ok_chunk,
-                            err_var,
-                            err_chunk,
+                        chunk.ops.push(Op::CallStoreAction {
+                            store: first,
+                            action: member,
+                            arg_count,
                         });
                         parsed_special = true;
                     }
@@ -2714,24 +3387,49 @@ impl<'a> Parser<'a> {
             if self.consume_str(".") {
                 let member = self.parse_ident()?;
                 if self.peek_ws_char() == Some('(') {
-                    self.expect_str("(")?;
-                    let mut arg_count = 0usize;
-                    loop {
-                        self.skip_ws();
-                        if self.consume_str(")") {
-                            break;
+                    let list_transform = match member.as_str() {
+                        "filter" => Some(ListTransformKind::Filter),
+                        "map" => Some(ListTransformKind::Map),
+                        "sortBy" => Some(ListTransformKind::SortBy),
+                        "sortByDesc" => Some(ListTransformKind::SortByDesc),
+                        "find" => Some(ListTransformKind::Find),
+                        "any" => Some(ListTransformKind::Any),
+                        "all" => Some(ListTransformKind::All),
+                        _ => None,
+                    };
+                    if let Some(kind) = list_transform {
+                        self.expect_str("(")?;
+                        let param = self.parse_ident()?;
+                        self.expect_str("=>")?;
+                        let body = if self.consume_str("{") {
+                            let c = self.parse_block_chunk()?;
+                            self.expect_str("}")?;
+                            c
+                        } else {
+                            self.parse_expr_chunk()?
+                        };
+                        self.expect_str(")")?;
+                        chunk.ops.push(Op::ListTransform { kind, param, body });
+                    } else {
+                        self.expect_str("(")?;
+                        let mut arg_count = 0usize;
+                        loop {
+                            self.skip_ws();
+                            if self.consume_str(")") {
+                                break;
+                            }
+                            self.compile_ternary(chunk)?;
+                            arg_count += 1;
+                            if !self.consume_str(",") {
+                                self.expect_str(")")?;
+                                break;
+                            }
                         }
-                        self.compile_ternary(chunk)?;
-                        arg_count += 1;
-                        if !self.consume_str(",") {
-                            self.expect_str(")")?;
-                            break;
-                        }
+                        chunk.ops.push(Op::CallMethod {
+                            name: member,
+                            arg_count,
+                        });
                     }
-                    chunk.ops.push(Op::CallMethod {
-                        name: member,
-                        arg_count,
-                    });
                 } else {
                     chunk.ops.push(Op::GetField(member));
                 }
@@ -2849,6 +3547,8 @@ impl<'a> Parser<'a> {
             "true" => chunk.ops.push(Op::PushConst(Value::Bool(true))),
             "false" => chunk.ops.push(Op::PushConst(Value::Bool(false))),
             "null" => chunk.ops.push(Op::PushConst(Value::Null)),
+            "if" => self.compile_if_expr(chunk)?,
+            "when" => self.compile_when_expr(chunk)?,
             _ => {
                 if self.peek_ws_char() == Some('(') {
                     self.expect_str("(")?;

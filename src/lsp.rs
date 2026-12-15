@@ -154,7 +154,22 @@ fn publish_diagnostics<W: Write>(
     targets: &[String],
 ) -> io::Result<()> {
     let mut diags = Vec::new();
-    match compiler::compile(text) {
+    let compile_res = match compiler::compile(text) {
+        Ok(b) => Ok(b),
+        Err(single_err) => {
+            if let Some(path_str) = uri.strip_prefix("file://") {
+                let p = std::path::Path::new(path_str);
+                if p.exists() {
+                    compiler::compile_file(p)
+                } else {
+                    Err(single_err)
+                }
+            } else {
+                Err(single_err)
+            }
+        }
+    };
+    match compile_res {
         Err(err) => {
             let line = err.line.saturating_sub(1);
             let col = err.col.saturating_sub(1);
@@ -169,7 +184,17 @@ fn publish_diagnostics<W: Write>(
             }));
         }
         Ok(_) => {
-            if let Ok(port_diags) = ports::check_source(text, targets) {
+            let port_res = if let Some(path_str) = uri.strip_prefix("file://") {
+                let p = std::path::Path::new(path_str);
+                if p.exists() {
+                    ports::check_file(p, targets)
+                } else {
+                    ports::check_source(text, targets)
+                }
+            } else {
+                ports::check_source(text, targets)
+            };
+            if let Ok(port_diags) = port_res {
                 for d in port_diags {
                     let line = d.line.saturating_sub(1);
                     let col = d.col.saturating_sub(1);

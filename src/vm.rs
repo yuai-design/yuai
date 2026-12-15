@@ -4,20 +4,84 @@ use crate::signing::{self, VerifyError};
 use crate::value::{CommandState, QueryState, SignalRef, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Portable, deterministic Yuai Bytecode VM with stable keyed node IDs,
-/// per-instance component state, named slots, consumer stream combinators,
-/// command lifecycle + ok/err handlers, ambient `<Host>` listeners, typed widgets,
-/// and HMAC-SHA256 signed snapshots.
+/// Reactive dependency key tracked per component instance for signal-driven selective re-rendering.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SignalKey {
+    LocalState(String, String),
+    StoreSignal(String, String),
+    Command(u32),
+    Demand(String),
+    StreamView(String),
+    Route,
+    Target,
+}
+
+/// Instrumentation counters proving signal-driven selective re-rendering and zero-change skipping.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RenderStats {
+    pub total_reconciles: usize,
+    pub skipped_reconciles: usize,
+    pub executed_component_renders: usize,
+    pub skipped_component_renders: usize,
+}
+
+/// Per-component-instance memoization & reactive dependency cache (ephemeral, rebuilt on restore).
+#[derive(Debug, Clone)]
+struct ComponentCache {
+    parent_path: Option<String>,
+    last_props: BTreeMap<String, Value>,
+    last_style_classes: Vec<String>,
+    last_style_props: BTreeMap<String, String>,
+    last_parent_locals: Option<BTreeMap<String, Value>>,
+    deps: BTreeSet<SignalKey>,
+    rendered: Vec<RenderedNode>,
+    demands: BTreeMap<String, ActiveDemand>,
+    listeners: BTreeMap<String, ActiveListener>,
+    handlers: Vec<((u32, String), BoundHandler)>,
+    host_handlers: Vec<(String, BoundHandler)>,
+    stream_consumers: Vec<(String, StreamConsumer)>,
+    descendant_instances: BTreeSet<String>,
+}
+
+/// Collectors passed down through a single component instance render so its cache is self-contained.
+#[derive(Default)]
+struct RenderCollectors {
+    demands: BTreeMap<String, ActiveDemand>,
+    listeners: BTreeMap<String, ActiveListener>,
+    handlers: Vec<((u32, String), BoundHandler)>,
+    host_handlers: Vec<(String, BoundHandler)>,
+    stream_consumers: Vec<(String, StreamConsumer)>,
+    descendants: BTreeSet<String>,
+}
+
+impl RenderCollectors {
+    fn extend_from(&mut self, other: RenderCollectors) {
+        self.demands.extend(other.demands);
+        self.listeners.extend(other.listeners);
+        self.handlers.extend(other.handlers);
+        self.host_handlers.extend(other.host_handlers);
+        self.stream_consumers.extend(other.stream_consumers);
+        self.descendants.extend(other.descendants);
+    }
+}
+
+/// Portable, deterministic Yuai Bytecode VM with:
+/// - Fine-grained signal-driven selective re-rendering & zero-change dispatch skipping
+/// - Automatic unmount garbage collection for `instance_state`, `node_ids`, `stream_views`, and `command_states`
+/// - First-class serializable `Signal`s (local, derived, store, command, query/stream)
+/// - Shared `store`s, `theme` tokens, `Route.go` navigation, typed widgets, named slots, and HMAC-SHA256 snapshots.
 pub struct Vm {
     pub bundle: Bundle,
     pub route: Route,
     pub target: Target,
-    /// Per-instance component state keyed by hierarchical instance path (e.g. "root", "root/Card#0").
+    /// Per-instance component state keyed by hierarchical instance path.
     pub instance_state: BTreeMap<String, BTreeMap<String, Value>>,
+    /// Shared reactive `store` state keyed by store name.
+    pub store_state: BTreeMap<String, BTreeMap<String, Value>>,
     pub source_cache: BTreeMap<String, QueryState>,
-    /// Per-call-site accumulated stream views (e.g. `.window(300)`, `.collect()`, `.keyed("id")`, `.fold(...)`).
+    /// Per-call-site accumulated stream views (`.window`, `.collect`, `.keyed`, `.fold`).
     pub stream_views: BTreeMap<String, QueryState>,
-    /// Per-invocation command lifecycle keyed by unique `command_id` (referenced via `Value::Signal(SignalRef::Command(id))`).
+    /// Per-invocation command lifecycle keyed by unique `command_id`.
     pub command_states: BTreeMap<u32, CommandState>,
     pub active_demands: BTreeMap<String, ActiveDemand>,
     pub active_listeners: BTreeMap<String, ActiveListener>,
@@ -26,6 +90,8 @@ pub struct Vm {
     pub next_node_id: u32,
     pub rendered: Vec<RenderedNode>,
     pub next_command_id: u32,
+    /// Public reactive rendering statistics (for telemetry & tests).
+    pub stats: RenderStats,
     /// Ephemeral handler registries rebuilt during render.
     handlers: BTreeMap<(u32, String), BoundHandler>,
     host_handlers: BTreeMap<String, BoundHandler>,
@@ -33,6 +99,11 @@ pub struct Vm {
     stream_consumers: BTreeMap<String, Vec<StreamConsumer>>,
     /// Tracks in-flight commands so `CommandResult` triggers `ok`/`err` handlers & `invalidates`.
     pending_commands: BTreeMap<u32, PendingCommand>,
+    /// Signal-driven selective re-render state.
+    component_cache: BTreeMap<String, ComponentCache>,
+    dirty_signals: BTreeSet<SignalKey>,
+    dep_stack: Vec<BTreeSet<SignalKey>>,
+    has_rendered: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +162,7 @@ impl Vm {
             route,
             target,
             instance_state: BTreeMap::new(),
+            store_state: BTreeMap::new(),
             source_cache: BTreeMap::new(),
             stream_views: BTreeMap::new(),
             command_states: BTreeMap::new(),
@@ -100,12 +172,17 @@ impl Vm {
             next_node_id: 1,
             rendered: Vec::new(),
             next_command_id: 1,
+            stats: RenderStats::default(),
             handlers: BTreeMap::new(),
             host_handlers: BTreeMap::new(),
             stream_consumers: BTreeMap::new(),
             pending_commands: BTreeMap::new(),
+            component_cache: BTreeMap::new(),
+            dirty_signals: BTreeSet::new(),
+            dep_stack: Vec::new(),
+            has_rendered: false,
         };
-        let batch = vm.reconcile(Vec::new(), Vec::new());
+        let batch = vm.reconcile(Vec::new(), Vec::new(), Vec::new());
         (vm, batch)
     }
 
@@ -117,6 +194,7 @@ impl Vm {
             route: snap.route,
             target: snap.target,
             instance_state: snap.instance_state,
+            store_state: snap.store_state,
             source_cache: snap.source_cache,
             stream_views: snap.stream_views,
             command_states: snap.command_states,
@@ -126,14 +204,22 @@ impl Vm {
             next_node_id: snap.next_node_id.max(1),
             rendered: snap.rendered,
             next_command_id: snap.next_command_id,
+            stats: RenderStats::default(),
             handlers: BTreeMap::new(),
             host_handlers: BTreeMap::new(),
             stream_consumers: BTreeMap::new(),
             pending_commands: BTreeMap::new(),
+            component_cache: BTreeMap::new(),
+            dirty_signals: BTreeSet::new(),
+            dep_stack: Vec::new(),
+            has_rendered: false,
         };
-        let mut dummy_demands = BTreeMap::new();
-        let mut dummy_listeners = BTreeMap::new();
-        let _ = vm.render_entry(&mut dummy_demands, &mut dummy_listeners);
+        // Rebuild ephemeral handlers, stream consumers, and component dependency caches
+        let mut collectors = RenderCollectors::default();
+        let dirty = BTreeSet::new();
+        let _ = vm.render_entry(&mut collectors, &dirty);
+        vm.install_collectors(&collectors);
+        vm.has_rendered = true;
         Ok(vm)
     }
 
@@ -152,11 +238,32 @@ impl Vm {
         self.instance_state.get("root")
     }
 
+    /// Inspect currently pending `(command_id, source, command)` tuples (used by `yuai test`).
+    pub fn pending_command_list(&self) -> Vec<(u32, String, String)> {
+        self.pending_commands
+            .iter()
+            .map(|(&id, p)| (id, p.source.clone(), p.command.clone()))
+            .collect()
+    }
+
+    fn record_dep(&mut self, key: SignalKey) {
+        if let Some(top) = self.dep_stack.last_mut() {
+            top.insert(key);
+        }
+    }
+
+    fn mark_dirty(&mut self, key: SignalKey) {
+        self.dirty_signals.insert(key);
+    }
+
     /// Core ABI 3: Dispatch an external InputEvent and produce UI patches, demand diffs,
-    /// listener diffs, and commands.
+    /// listener diffs, commands, and route navigation ops.
+    /// Automatically skips re-rendering when no tracked signal actually changed!
     pub fn dispatch(&mut self, input: InputEvent) -> OutputBatch {
         let mut commands = Vec::new();
         let mut refreshes = Vec::new();
+        let mut routes = Vec::new();
+        self.dirty_signals.clear();
 
         match input {
             InputEvent::UserEvent {
@@ -165,7 +272,7 @@ impl Vm {
                 payload,
             } => {
                 if let Some(bound) = self.handlers.get(&(node_id, event)).cloned() {
-                    self.run_bound_handler(&bound, payload, &mut commands);
+                    self.run_bound_handler(&bound, payload, &mut commands, &mut routes);
                 }
             }
             InputEvent::HostEvent {
@@ -173,7 +280,7 @@ impl Vm {
                 payload,
             } => {
                 if let Some(bound) = self.host_handlers.get(&listener_id).cloned() {
-                    self.run_bound_handler(&bound, payload, &mut commands);
+                    self.run_bound_handler(&bound, payload, &mut commands, &mut routes);
                 }
             }
             InputEvent::DataResult {
@@ -186,13 +293,19 @@ impl Vm {
                 } else {
                     QueryState::Failed(value.clone())
                 };
-                self.source_cache.insert(demand_id.clone(), qstate);
+                if self.source_cache.get(&demand_id) != Some(&qstate) {
+                    self.source_cache.insert(demand_id.clone(), qstate);
+                    self.mark_dirty(SignalKey::Demand(demand_id.clone()));
+                }
                 if ok {
                     self.apply_stream_update(&demand_id, StreamDeliveryOp::Replace, &value);
                 } else if let Some(consumers) = self.stream_consumers.get(&demand_id).cloned() {
+                    let failed = QueryState::Failed(value);
                     for c in consumers {
-                        self.stream_views
-                            .insert(c.view_key, QueryState::Failed(value.clone()));
+                        if self.stream_views.get(&c.view_key) != Some(&failed) {
+                            self.stream_views.insert(c.view_key.clone(), failed.clone());
+                            self.mark_dirty(SignalKey::StreamView(c.view_key));
+                        }
                     }
                 }
             }
@@ -201,7 +314,6 @@ impl Vm {
                 op,
                 value,
             } => {
-                // Keep raw source_cache updated for `.latest()` / plain consumers
                 let next_raw = match op {
                     StreamDeliveryOp::Replace | StreamDeliveryOp::Delta => value.clone(),
                     StreamDeliveryOp::Append => {
@@ -215,8 +327,11 @@ impl Vm {
                     }
                     StreamDeliveryOp::Patch => value.clone(),
                 };
-                self.source_cache
-                    .insert(demand_id.clone(), QueryState::Ready(next_raw));
+                let next_q = QueryState::Ready(next_raw);
+                if self.source_cache.get(&demand_id) != Some(&next_q) {
+                    self.source_cache.insert(demand_id.clone(), next_q);
+                    self.mark_dirty(SignalKey::Demand(demand_id.clone()));
+                }
                 self.apply_stream_update(&demand_id, op, &value);
             }
             InputEvent::CommandResult {
@@ -228,6 +343,7 @@ impl Vm {
                     if ok {
                         self.command_states
                             .insert(command_id, CommandState::Succeeded(value.clone()));
+                        self.mark_dirty(SignalKey::Command(command_id));
                         if let Some(ok_chunk) = &pending.ok_chunk {
                             let mut locals = pending.locals.clone();
                             if let Some(v) = &pending.ok_var {
@@ -236,10 +352,12 @@ impl Vm {
                             let _ = self.eval_chunk(
                                 &pending.instance_path,
                                 &pending.comp_name,
+                                None,
                                 ok_chunk,
                                 &locals,
                                 &pending.parent_events,
                                 &mut commands,
+                                &mut routes,
                             );
                         }
 
@@ -252,16 +370,23 @@ impl Vm {
                             .map(|c| c.invalidates.clone())
                             .unwrap_or_default();
 
-                        for (demand_id, active) in &self.active_demands {
+                        let active_snapshot: Vec<(String, ActiveDemand)> = self
+                            .active_demands
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        for (demand_id, active) in active_snapshot {
                             if active.source == pending.source && invalidates.contains(&active.query)
                             {
                                 if let Some(QueryState::Ready(old_val)) =
-                                    self.source_cache.get(demand_id).cloned()
+                                    self.source_cache.get(&demand_id).cloned()
                                 {
                                     self.source_cache
                                         .insert(demand_id.clone(), QueryState::Stale(old_val));
+                                    self.mark_dirty(SignalKey::Demand(demand_id.clone()));
                                 }
-                                if let Some(consumers) = self.stream_consumers.get(demand_id) {
+                                if let Some(consumers) = self.stream_consumers.get(&demand_id).cloned()
+                                {
                                     for c in consumers {
                                         if let Some(QueryState::Ready(old_val)) =
                                             self.stream_views.get(&c.view_key).cloned()
@@ -270,20 +395,22 @@ impl Vm {
                                                 c.view_key.clone(),
                                                 QueryState::Stale(old_val),
                                             );
+                                            self.mark_dirty(SignalKey::StreamView(c.view_key));
                                         }
                                     }
                                 }
                                 refreshes.push(DemandOp::Refresh {
-                                    demand_id: demand_id.clone(),
-                                    source: active.source.clone(),
-                                    query: active.query.clone(),
-                                    args: active.args.clone(),
+                                    demand_id,
+                                    source: active.source,
+                                    query: active.query,
+                                    args: active.args,
                                 });
                             }
                         }
                     } else {
                         self.command_states
                             .insert(command_id, CommandState::Failed(value.clone()));
+                        self.mark_dirty(SignalKey::Command(command_id));
                         if let Some(err_chunk) = &pending.err_chunk {
                             let mut locals = pending.locals.clone();
                             if let Some(v) = &pending.err_var {
@@ -292,24 +419,32 @@ impl Vm {
                             let _ = self.eval_chunk(
                                 &pending.instance_path,
                                 &pending.comp_name,
+                                None,
                                 err_chunk,
                                 &locals,
                                 &pending.parent_events,
                                 &mut commands,
+                                &mut routes,
                             );
                         }
                     }
                 }
             }
             InputEvent::RouteChanged { route } => {
-                self.route = route;
+                if self.route != route {
+                    self.route = route;
+                    self.mark_dirty(SignalKey::Route);
+                }
             }
             InputEvent::TargetChanged { target } => {
-                self.target = target;
+                if self.target != target {
+                    self.target = target;
+                    self.mark_dirty(SignalKey::Target);
+                }
             }
         }
 
-        self.reconcile(commands, refreshes)
+        self.reconcile(commands, refreshes, routes)
     }
 
     fn run_bound_handler(
@@ -317,6 +452,7 @@ impl Vm {
         bound: &BoundHandler,
         payload: Value,
         commands: &mut Vec<CommandInvoke>,
+        routes: &mut Vec<RouteOp>,
     ) {
         let mut locals = bound.locals.clone();
         if let Some(param) = &bound.param {
@@ -325,10 +461,12 @@ impl Vm {
         let _ = self.eval_chunk(
             &bound.instance_path,
             &bound.comp_name,
+            None,
             &bound.chunk,
             &locals,
             &bound.parent_events,
             commands,
+            routes,
         );
     }
 
@@ -338,6 +476,7 @@ impl Vm {
         };
         let empty_events = BTreeMap::new();
         let mut dummy_cmds = Vec::new();
+        let mut dummy_routes = Vec::new();
         for c in consumers {
             let current = match self.stream_views.get(&c.view_key) {
                 Some(QueryState::Ready(v)) | Some(QueryState::Stale(v)) => Some(v.clone()),
@@ -435,10 +574,12 @@ impl Vm {
                             None => self.eval_chunk(
                                 &c.instance_path,
                                 &c.comp_name,
+                                None,
                                 init,
                                 &c.locals,
                                 &empty_events,
                                 &mut dummy_cmds,
+                                &mut dummy_routes,
                             ),
                         };
                         let mut fold_locals = c.locals.clone();
@@ -447,16 +588,22 @@ impl Vm {
                         self.eval_chunk(
                             &c.instance_path,
                             &c.comp_name,
+                            None,
                             reducer,
                             &fold_locals,
                             &empty_events,
                             &mut dummy_cmds,
+                            &mut dummy_routes,
                         )
                     }
                 });
             }
             if let Some(val) = acc {
-                self.stream_views.insert(c.view_key, QueryState::Ready(val));
+                let next_q = QueryState::Ready(val);
+                if self.stream_views.get(&c.view_key) != Some(&next_q) {
+                    self.stream_views.insert(c.view_key.clone(), next_q);
+                    self.mark_dirty(SignalKey::StreamView(c.view_key));
+                }
             }
         }
     }
@@ -467,6 +614,7 @@ impl Vm {
             route: self.route.clone(),
             target: self.target.clone(),
             instance_state: self.instance_state.clone(),
+            store_state: self.store_state.clone(),
             source_cache: self.source_cache.clone(),
             stream_views: self.stream_views.clone(),
             command_states: self.command_states.clone(),
@@ -513,6 +661,7 @@ impl Vm {
         }
         let mut map = BTreeMap::new();
         let mut dummy_cmds = Vec::new();
+        let mut dummy_routes = Vec::new();
         let empty_events = BTreeMap::new();
         for s in &comp.states {
             let val = s
@@ -522,10 +671,12 @@ impl Vm {
                     self.eval_chunk(
                         instance_path,
                         &comp.name,
+                        None,
                         c,
                         locals,
                         &empty_events,
                         &mut dummy_cmds,
+                        &mut dummy_routes,
                     )
                 })
                 .unwrap_or(Value::Null);
@@ -534,23 +685,125 @@ impl Vm {
         self.instance_state.insert(instance_path.to_string(), map);
     }
 
+    fn ensure_store_state(&mut self, store_name: &str) {
+        if self.store_state.contains_key(store_name) {
+            return;
+        }
+        let Some(store_def) = self.bundle.get_store(store_name).cloned() else {
+            return;
+        };
+        let mut map = BTreeMap::new();
+        let mut dummy_cmds = Vec::new();
+        let mut dummy_routes = Vec::new();
+        let empty_locals = BTreeMap::new();
+        let empty_events = BTreeMap::new();
+        for sig in &store_def.signals {
+            let val = sig
+                .default
+                .as_ref()
+                .map(|c| {
+                    self.eval_chunk(
+                        "root",
+                        "",
+                        Some(store_name),
+                        c,
+                        &empty_locals,
+                        &empty_events,
+                        &mut dummy_cmds,
+                        &mut dummy_routes,
+                    )
+                })
+                .unwrap_or(Value::Null);
+            map.insert(sig.name.clone(), val);
+        }
+        self.store_state.insert(store_name.to_string(), map);
+    }
+
+    fn install_collectors(&mut self, collectors: &RenderCollectors) {
+        self.handlers.clear();
+        for (k, v) in &collectors.handlers {
+            self.handlers.insert(k.clone(), v.clone());
+        }
+        self.host_handlers.clear();
+        for (k, v) in &collectors.host_handlers {
+            self.host_handlers.insert(k.clone(), v.clone());
+        }
+        self.stream_consumers.clear();
+        for (did, sc) in &collectors.stream_consumers {
+            self.stream_consumers
+                .entry(did.clone())
+                .or_default()
+                .push(sc.clone());
+        }
+    }
+
+    /// Compute the exact set of component instances whose tracked `SignalKey`s changed,
+    /// propagating dirty flags up to `"root"` so selective rendering only walks affected branches.
+    fn compute_dirty_instances(&self) -> BTreeSet<String> {
+        let mut dirty = BTreeSet::new();
+        for (inst_path, cache) in &self.component_cache {
+            if cache.deps.iter().any(|k| self.dirty_signals.contains(k)) {
+                let mut cur = Some(inst_path.clone());
+                while let Some(p) = cur {
+                    if !dirty.insert(p.clone()) {
+                        break;
+                    }
+                    cur = self.component_cache.get(&p).and_then(|c| c.parent_path.clone());
+                }
+            }
+        }
+        dirty
+    }
+
     fn reconcile(
         &mut self,
         commands: Vec<CommandInvoke>,
         mut extra_demands: Vec<DemandOp>,
+        routes: Vec<RouteOp>,
     ) -> OutputBatch {
-        let mut new_demands = BTreeMap::new();
-        let mut new_listeners = BTreeMap::new();
-        self.handlers.clear();
-        self.host_handlers.clear();
-        self.stream_consumers.clear();
+        // Fast path: if already rendered and ZERO tracked signals changed, skip rendering & diffing completely!
+        if self.has_rendered && self.dirty_signals.is_empty() && extra_demands.is_empty() {
+            self.stats.skipped_reconciles += 1;
+            self.gc_command_states();
+            return OutputBatch {
+                patches: Vec::new(),
+                demands: Vec::new(),
+                commands,
+                listeners: Vec::new(),
+                routes,
+            };
+        }
 
-        let new_tree = self.render_entry(&mut new_demands, &mut new_listeners);
+        self.stats.total_reconciles += 1;
+        let dirty_instances = if self.has_rendered {
+            self.compute_dirty_instances()
+        } else {
+            BTreeSet::new()
+        };
+
+        // If signals changed that no mounted component depends on, skip tree walk!
+        if self.has_rendered && dirty_instances.is_empty() && extra_demands.is_empty() {
+            self.stats.skipped_reconciles += 1;
+            self.gc_command_states();
+            return OutputBatch {
+                patches: Vec::new(),
+                demands: Vec::new(),
+                commands,
+                listeners: Vec::new(),
+                routes,
+            };
+        }
+
+        let mut collectors = RenderCollectors::default();
+        let new_tree = self.render_entry(&mut collectors, &dirty_instances);
+        self.install_collectors(&collectors);
+        self.has_rendered = true;
+
         let patches = diff_trees(&self.rendered, &new_tree);
         self.rendered = new_tree;
 
         let mut demand_ops = Vec::new();
-        for (id, demand) in &new_demands {
+        for (id, demand) in &collectors.demands {
             if !self.active_demands.contains_key(id) {
                 demand_ops.push(DemandOp::Subscribe {
                     demand_id: id.clone(),
@@ -562,17 +815,17 @@ impl Vm {
             }
         }
         for id in self.active_demands.keys() {
-            if !new_demands.contains_key(id) {
+            if !collectors.demands.contains_key(id) {
                 demand_ops.push(DemandOp::Unsubscribe {
                     demand_id: id.clone(),
                 });
             }
         }
         demand_ops.append(&mut extra_demands);
-        self.active_demands = new_demands;
+        self.active_demands = collectors.demands;
 
         let mut listener_ops = Vec::new();
-        for (id, listener) in &new_listeners {
+        for (id, listener) in &collectors.listeners {
             if !self.active_listeners.contains_key(id) {
                 listener_ops.push(ListenerOp::Register {
                     listener_id: id.clone(),
@@ -582,13 +835,16 @@ impl Vm {
             }
         }
         for id in self.active_listeners.keys() {
-            if !new_listeners.contains_key(id) {
+            if !collectors.listeners.contains_key(id) {
                 listener_ops.push(ListenerOp::Unregister {
                     listener_id: id.clone(),
                 });
             }
         }
-        self.active_listeners = new_listeners;
+        self.active_listeners = collectors.listeners;
+
+        // Unmount GC: keep instance_state, component_cache, node_ids, stream_views, and command_states strictly bounded!
+        self.gc_unmounted(&collectors.descendants);
         self.gc_command_states();
 
         OutputBatch {
@@ -596,14 +852,39 @@ impl Vm {
             demands: demand_ops,
             commands,
             listeners: listener_ops,
+            routes,
         }
     }
 
-    /// Prune completed `command_states` entries no longer pending or referenced by any component state.
+    fn gc_unmounted(&mut self, visited_instances: &BTreeSet<String>) {
+        self.instance_state
+            .retain(|k, _| visited_instances.contains(k));
+        self.component_cache
+            .retain(|k, _| visited_instances.contains(k));
+
+        let mut live_node_ids = BTreeSet::new();
+        collect_rendered_node_ids(&self.rendered, &mut live_node_ids);
+        self.node_ids.retain(|_, id| live_node_ids.contains(id));
+
+        let active_view_keys: BTreeSet<&str> = self
+            .stream_consumers
+            .values()
+            .flat_map(|v| v.iter().map(|c| c.view_key.as_str()))
+            .collect();
+        self.stream_views
+            .retain(|k, _| active_view_keys.contains(k.as_str()));
+    }
+
+    /// Prune completed `command_states` entries no longer pending or referenced by any component or store state.
     fn gc_command_states(&mut self) {
         let mut live: BTreeSet<u32> = self.pending_commands.keys().copied().collect();
         for inst_map in self.instance_state.values() {
             for val in inst_map.values() {
+                collect_referenced_command_ids(val, &mut live);
+            }
+        }
+        for store_map in self.store_state.values() {
+            for val in store_map.values() {
                 collect_referenced_command_ids(val, &mut live);
             }
         }
@@ -616,20 +897,23 @@ impl Vm {
         instance_path: &str,
         locals: &mut BTreeMap<String, Value>,
         parent_events: &BTreeMap<String, Box<BoundHandler>>,
-        demands: &mut BTreeMap<String, ActiveDemand>,
+        collectors: &mut RenderCollectors,
     ) {
         let mut dummy_cmds = Vec::new();
+        let mut dummy_routes = Vec::new();
         for d in &comp.derived {
             if let Some(chunk) = &d.default {
                 let site = format!("{}/sig:{}", instance_path, d.name);
-                let val = self.eval_chunk_with_demands(
+                let val = self.eval_chunk_with_collectors(
                     instance_path,
                     &comp.name,
+                    None,
                     chunk,
                     locals,
                     parent_events,
                     &mut dummy_cmds,
-                    Some(demands),
+                    &mut dummy_routes,
+                    Some(collectors),
                     &site,
                 );
                 locals.insert(d.name.clone(), val);
@@ -639,29 +923,137 @@ impl Vm {
 
     fn render_entry(
         &mut self,
-        demands: &mut BTreeMap<String, ActiveDemand>,
-        listeners: &mut BTreeMap<String, ActiveListener>,
+        collectors: &mut RenderCollectors,
+        dirty_instances: &BTreeSet<String>,
     ) -> Vec<RenderedNode> {
         let entry_name = self.bundle.entry.clone();
         if let Some(comp) = self.bundle.get_component(&entry_name).cloned() {
-            let mut locals = BTreeMap::new();
+            let props = BTreeMap::new();
             let parent_events = BTreeMap::new();
-            self.ensure_instance_state(&comp, "root", &locals);
-            self.eval_derived_signals(&comp, "root", &mut locals, &parent_events, demands);
-            self.render_nodes(
+            self.render_component_instance(
                 &comp,
                 "root",
-                "root",
-                &comp.render,
-                &locals,
-                &parent_events,
                 None,
-                demands,
-                listeners,
+                props,
+                Vec::new(),
+                BTreeMap::new(),
+                parent_events,
+                None,
+                None,
+                collectors,
+                dirty_instances,
             )
         } else {
             Vec::new()
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_component_instance(
+        &mut self,
+        comp: &ComponentDef,
+        instance_path: &str,
+        parent_path: Option<&str>,
+        props: BTreeMap<String, Value>,
+        forwarded_style_classes: Vec<String>,
+        forwarded_style_props: BTreeMap<String, String>,
+        parent_events: BTreeMap<String, Box<BoundHandler>>,
+        parent_locals_if_events: Option<BTreeMap<String, Value>>,
+        slot: Option<&SlotContext>,
+        out_collectors: &mut RenderCollectors,
+        dirty_instances: &BTreeSet<String>,
+    ) -> Vec<RenderedNode> {
+        let has_slots = slot.map(|s| !s.default_nodes.is_empty() || !s.named_nodes.is_empty()).unwrap_or(false)
+            || component_contains_slot(&comp.render);
+
+        // Signal-driven selective re-render cache check!
+        if self.has_rendered && !dirty_instances.contains(instance_path) && !has_slots {
+            if let Some(cached) = self.component_cache.get(instance_path).cloned() {
+                if cached.last_props == props
+                    && cached.last_style_classes == forwarded_style_classes
+                    && cached.last_style_props == forwarded_style_props
+                    && cached.last_parent_locals == parent_locals_if_events
+                {
+                    self.stats.skipped_component_renders += 1;
+                    out_collectors.demands.extend(cached.demands);
+                    out_collectors.listeners.extend(cached.listeners);
+                    out_collectors.handlers.extend(cached.handlers);
+                    out_collectors.host_handlers.extend(cached.host_handlers);
+                    out_collectors.stream_consumers.extend(cached.stream_consumers);
+                    out_collectors.descendants.insert(instance_path.to_string());
+                    out_collectors
+                        .descendants
+                        .extend(cached.descendant_instances);
+                    return cached.rendered;
+                }
+            }
+        }
+
+        self.stats.executed_component_renders += 1;
+        let mut sub_collectors = RenderCollectors::default();
+        sub_collectors.descendants.insert(instance_path.to_string());
+
+        self.dep_stack.push(BTreeSet::new());
+        let mut locals = props.clone();
+        self.ensure_instance_state(comp, instance_path, &locals);
+        self.eval_derived_signals(comp, instance_path, &mut locals, &parent_events, &mut sub_collectors);
+        let mut rendered = self.render_nodes(
+            comp,
+            instance_path,
+            instance_path,
+            &comp.render,
+            &locals,
+            &parent_events,
+            slot,
+            &mut sub_collectors,
+            dirty_instances,
+        );
+        let deps = self.dep_stack.pop().unwrap_or_default();
+
+        // Apply any styles forwarded via `<MyCard::wide>` to top-level rendered element(s)
+        if !forwarded_style_classes.is_empty() || !forwarded_style_props.is_empty() {
+            for node in &mut rendered {
+                if let RenderedNode::Element {
+                    style_id,
+                    extra_style_ids,
+                    style_props,
+                    ..
+                } = node
+                {
+                    for cls in &forwarded_style_classes {
+                        if style_id.is_none() {
+                            *style_id = Some(cls.clone());
+                        } else {
+                            extra_style_ids.push(cls.clone());
+                        }
+                    }
+                    for (k, v) in &forwarded_style_props {
+                        style_props.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+
+        self.component_cache.insert(
+            instance_path.to_string(),
+            ComponentCache {
+                parent_path: parent_path.map(str::to_string),
+                last_props: props,
+                last_style_classes: forwarded_style_classes,
+                last_style_props: forwarded_style_props,
+                last_parent_locals: parent_locals_if_events,
+                deps,
+                rendered: rendered.clone(),
+                demands: sub_collectors.demands.clone(),
+                listeners: sub_collectors.listeners.clone(),
+                handlers: sub_collectors.handlers.clone(),
+                host_handlers: sub_collectors.host_handlers.clone(),
+                stream_consumers: sub_collectors.stream_consumers.clone(),
+                descendant_instances: sub_collectors.descendants.clone(),
+            },
+        );
+        out_collectors.extend_from(sub_collectors);
+        rendered
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -674,8 +1066,8 @@ impl Vm {
         locals: &BTreeMap<String, Value>,
         parent_events: &BTreeMap<String, Box<BoundHandler>>,
         slot: Option<&SlotContext>,
-        demands: &mut BTreeMap<String, ActiveDemand>,
-        listeners: &mut BTreeMap<String, ActiveListener>,
+        collectors: &mut RenderCollectors,
+        dirty_instances: &BTreeSet<String>,
     ) -> Vec<RenderedNode> {
         let mut out = Vec::new();
         for (idx, node) in nodes.iter().enumerate() {
@@ -689,12 +1081,112 @@ impl Vm {
                 locals,
                 parent_events,
                 slot,
-                demands,
-                listeners,
+                collectors,
+                dirty_instances,
                 &mut out,
             );
         }
         out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_style_refs(
+        &mut self,
+        comp: &ComponentDef,
+        instance_path: &str,
+        style_ref: &Option<StyleRef>,
+        extra_styles: &[StyleRef],
+        locals: &BTreeMap<String, Value>,
+        parent_events: &BTreeMap<String, Box<BoundHandler>>,
+        collectors: &mut RenderCollectors,
+        node_path: &str,
+    ) -> (Vec<String>, BTreeMap<String, String>) {
+        let mut dummy_cmds = Vec::new();
+        let mut dummy_routes = Vec::new();
+        let mut classes = Vec::new();
+        let mut style_props = BTreeMap::new();
+
+        for sref in style_ref.iter().chain(extra_styles.iter()) {
+            if let Some(sdef) = self.bundle.resolve_style(comp, &sref.name).cloned() {
+                classes.push(sdef.class_name.clone());
+                let style_slug = css_var_slug(&sdef.name);
+                let mut style_locals = locals.clone();
+                for (i, param) in sdef.params.iter().enumerate() {
+                    let arg_val = sref
+                        .args
+                        .get(i)
+                        .map(|c| {
+                            self.eval_chunk_with_collectors(
+                                instance_path,
+                                &comp.name,
+                                None,
+                                c,
+                                locals,
+                                parent_events,
+                                &mut dummy_cmds,
+                                &mut dummy_routes,
+                                Some(collectors),
+                                node_path,
+                            )
+                        })
+                        .or_else(|| param.default.clone())
+                        .unwrap_or(Value::Null);
+                    style_locals.insert(param.name.clone(), arg_val);
+                }
+                for prop in &sdef.props {
+                    if let StyleValue::Dynamic(chunk) = &prop.value {
+                        let v = self.eval_chunk_with_collectors(
+                            instance_path,
+                            &comp.name,
+                            None,
+                            chunk,
+                            &style_locals,
+                            parent_events,
+                            &mut dummy_cmds,
+                            &mut dummy_routes,
+                            Some(collectors),
+                            node_path,
+                        );
+                        style_props.insert(
+                            format!("{}--{}", style_slug, css_var_slug(&prop.name)),
+                            v.to_display_string(),
+                        );
+                    }
+                }
+                if !sdef.rules.is_empty() {
+                    self.record_dep(SignalKey::Target);
+                    let named_targets = self.bundle.targets.clone();
+                    for rule in &sdef.rules {
+                        if self.target.matches(&rule.predicate, &named_targets) {
+                            for prop in &rule.props {
+                                let val = match &prop.value {
+                                    StyleValue::Static(s) => s.clone(),
+                                    StyleValue::Dynamic(chunk) => self
+                                        .eval_chunk_with_collectors(
+                                            instance_path,
+                                            &comp.name,
+                                            None,
+                                            chunk,
+                                            &style_locals,
+                                            parent_events,
+                                            &mut dummy_cmds,
+                                            &mut dummy_routes,
+                                            Some(collectors),
+                                            node_path,
+                                        )
+                                        .to_display_string(),
+                                };
+                                style_props.insert(
+                                    format!("{}--{}", style_slug, css_var_slug(&prop.name)),
+                                    val,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (classes, style_props)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -708,11 +1200,12 @@ impl Vm {
         locals: &BTreeMap<String, Value>,
         parent_events: &BTreeMap<String, Box<BoundHandler>>,
         slot: Option<&SlotContext>,
-        demands: &mut BTreeMap<String, ActiveDemand>,
-        listeners: &mut BTreeMap<String, ActiveListener>,
+        collectors: &mut RenderCollectors,
+        dirty_instances: &BTreeSet<String>,
         out: &mut Vec<RenderedNode>,
     ) {
         let mut dummy_cmds = Vec::new();
+        let mut dummy_routes = Vec::new();
         match node {
             UiNode::TextStatic(s) => {
                 let id = self.alloc_stable_id(node_path);
@@ -723,14 +1216,16 @@ impl Vm {
             }
             UiNode::TextExpr(chunk) => {
                 let id = self.alloc_stable_id(node_path);
-                let val = self.eval_chunk_with_demands(
+                let val = self.eval_chunk_with_collectors(
                     instance_path,
                     &comp.name,
+                    None,
                     chunk,
                     locals,
                     parent_events,
                     &mut dummy_cmds,
-                    Some(demands),
+                    &mut dummy_routes,
+                    Some(collectors),
                     node_path,
                 );
                 out.push(RenderedNode::Text {
@@ -749,83 +1244,32 @@ impl Vm {
                 let id = self.alloc_stable_id(node_path);
                 let mut rendered_attrs = BTreeMap::new();
                 let mut rendered_props = BTreeMap::new();
-                let mut style_id = None;
-                let mut extra_style_ids = Vec::new();
-                let mut style_props = BTreeMap::new();
-
-                for (sidx, sref) in style_ref.iter().chain(extra_styles.iter()).enumerate() {
-                    if let Some(sdef) = comp.styles.iter().find(|s| s.name == sref.name) {
-                        if sidx == 0 {
-                            style_id = Some(sdef.class_name.clone());
-                        } else {
-                            extra_style_ids.push(sdef.class_name.clone());
-                        }
-                        let mut style_locals = locals.clone();
-                        for (i, param) in sdef.params.iter().enumerate() {
-                            let arg_val = sref
-                                .args
-                                .get(i)
-                                .map(|c| {
-                                    self.eval_chunk(
-                                        instance_path,
-                                        &comp.name,
-                                        c,
-                                        locals,
-                                        parent_events,
-                                        &mut dummy_cmds,
-                                    )
-                                })
-                                .or_else(|| param.default.clone())
-                                .unwrap_or(Value::Null);
-                            style_locals.insert(param.name.clone(), arg_val);
-                        }
-                        for prop in &sdef.props {
-                            if let StyleValue::Dynamic(chunk) = &prop.value {
-                                let v = self.eval_chunk(
-                                    instance_path,
-                                    &comp.name,
-                                    chunk,
-                                    &style_locals,
-                                    parent_events,
-                                    &mut dummy_cmds,
-                                );
-                                style_props.insert(prop.name.clone(), v.to_display_string());
-                            }
-                        }
-                        let named_targets = self.bundle.targets.clone();
-                        for rule in &sdef.rules {
-                            if self.target.matches(&rule.predicate, &named_targets) {
-                                for prop in &rule.props {
-                                    let val = match &prop.value {
-                                        StyleValue::Static(s) => s.clone(),
-                                        StyleValue::Dynamic(chunk) => self
-                                            .eval_chunk(
-                                                instance_path,
-                                                &comp.name,
-                                                chunk,
-                                                &style_locals,
-                                                parent_events,
-                                                &mut dummy_cmds,
-                                            )
-                                            .to_display_string(),
-                                    };
-                                    style_props.insert(prop.name.clone(), val);
-                                }
-                            }
-                        }
-                    }
-                }
+                let (classes, style_props) = self.eval_style_refs(
+                    comp,
+                    instance_path,
+                    style_ref,
+                    extra_styles,
+                    locals,
+                    parent_events,
+                    collectors,
+                    node_path,
+                );
+                let mut classes_iter = classes.into_iter();
+                let style_id = classes_iter.next();
+                let extra_style_ids: Vec<String> = classes_iter.collect();
 
                 for attr in attrs {
                     let attr_site = format!("{}/attr:{}", node_path, attr.name);
-                    let val = self.eval_chunk_with_demands(
+                    let val = self.eval_chunk_with_collectors(
                         instance_path,
                         &comp.name,
+                        None,
                         &attr.value,
                         locals,
                         parent_events,
                         &mut dummy_cmds,
-                        Some(demands),
+                        &mut dummy_routes,
+                        Some(collectors),
                         &attr_site,
                     );
                     rendered_attrs.insert(attr.name.clone(), val.to_display_string());
@@ -835,7 +1279,7 @@ impl Vm {
                 let mut event_names = Vec::new();
                 for ev in events {
                     event_names.push(ev.event.clone());
-                    self.handlers.insert(
+                    collectors.handlers.push((
                         (id, ev.event.clone()),
                         BoundHandler {
                             instance_path: instance_path.to_string(),
@@ -845,10 +1289,9 @@ impl Vm {
                             parent_events: parent_events.clone(),
                             chunk: ev.handler.clone(),
                         },
-                    );
+                    ));
                 }
 
-                // Semantic primitive normalization for the active port
                 let resolved_tag = self.normalize_tag_for_active_port(tag);
 
                 let rendered_children = self.render_nodes(
@@ -859,8 +1302,8 @@ impl Vm {
                     locals,
                     parent_events,
                     slot,
-                    demands,
-                    listeners,
+                    collectors,
+                    dirty_instances,
                 );
                 out.push(RenderedNode::Element {
                     id,
@@ -874,179 +1317,17 @@ impl Vm {
                     children: rendered_children,
                 });
             }
-            UiNode::When {
-                source,
-                query,
-                args,
-                stream_ops,
-                pending,
-                failed_var,
-                failed,
-                stale_var,
-                stale,
-                ready_var,
-                ready,
-            } => {
-                let mut eval_args = BTreeMap::new();
-                for (name, chunk) in args {
-                    let val = self.eval_chunk(
-                        instance_path,
-                        &comp.name,
-                        chunk,
-                        locals,
-                        parent_events,
-                        &mut dummy_cmds,
-                    );
-                    eval_args.insert(name.clone(), val);
-                }
-                let kind = self.demand_kind_for(source, query);
-                let demand_id = make_demand_id(source, query, &eval_args);
-                demands.insert(
-                    demand_id.clone(),
-                    ActiveDemand {
-                        kind,
-                        source: source.clone(),
-                        query: query.clone(),
-                        args: eval_args,
-                    },
-                );
-
-                let qstate = if !stream_ops.is_empty() {
-                    let view_key = format!("{}|{}", demand_id, node_path);
-                    self.stream_consumers
-                        .entry(demand_id.clone())
-                        .or_default()
-                        .push(StreamConsumer {
-                            view_key: view_key.clone(),
-                            instance_path: instance_path.to_string(),
-                            comp_name: comp.name.clone(),
-                            locals: locals.clone(),
-                            ops: stream_ops.clone(),
-                        });
-                    self.stream_views
-                        .get(&view_key)
-                        .cloned()
-                        .or_else(|| {
-                            // If raw cache already has a Ready value (e.g. fixture pre-seeded), derive initial view!
-                            if let Some(QueryState::Ready(v)) = self.source_cache.get(&demand_id).cloned()
-                            {
-                                self.apply_stream_update(&demand_id, StreamDeliveryOp::Replace, &v);
-                                self.stream_views.get(&view_key).cloned()
-                            } else {
-                                None
-                            }
-                        })
-                        .unwrap_or(QueryState::Pending)
-                } else {
-                    self.source_cache
-                        .get(&demand_id)
-                        .cloned()
-                        .unwrap_or(QueryState::Pending)
-                };
-
-                match qstate {
-                    QueryState::Pending => {
-                        let p = format!("{}/pending", node_path);
-                        let mut branch = self.render_nodes(
-                            comp,
-                            instance_path,
-                            &p,
-                            pending,
-                            locals,
-                            parent_events,
-                            slot,
-                            demands,
-                            listeners,
-                        );
-                        out.append(&mut branch);
-                    }
-                    QueryState::Failed(err) => {
-                        let mut sub_locals = locals.clone();
-                        if let Some(var) = failed_var {
-                            sub_locals.insert(var.clone(), err);
-                        }
-                        let p = format!("{}/failed", node_path);
-                        let mut branch = self.render_nodes(
-                            comp,
-                            instance_path,
-                            &p,
-                            failed,
-                            &sub_locals,
-                            parent_events,
-                            slot,
-                            demands,
-                            listeners,
-                        );
-                        out.append(&mut branch);
-                    }
-                    QueryState::Stale(val) => {
-                        let mut sub_locals = locals.clone();
-                        if !stale.is_empty() {
-                            if let Some(var) = stale_var {
-                                sub_locals.insert(var.clone(), val);
-                            }
-                            let p = format!("{}/stale", node_path);
-                            let mut branch = self.render_nodes(
-                                comp,
-                                instance_path,
-                                &p,
-                                stale,
-                                &sub_locals,
-                                parent_events,
-                                slot,
-                                demands,
-                                listeners,
-                            );
-                            out.append(&mut branch);
-                        } else {
-                            if let Some(var) = ready_var {
-                                sub_locals.insert(var.clone(), val);
-                            }
-                            let p = format!("{}/ready", node_path);
-                            let mut branch = self.render_nodes(
-                                comp,
-                                instance_path,
-                                &p,
-                                ready,
-                                &sub_locals,
-                                parent_events,
-                                slot,
-                                demands,
-                                listeners,
-                            );
-                            out.append(&mut branch);
-                        }
-                    }
-                    QueryState::Ready(val) => {
-                        let mut sub_locals = locals.clone();
-                        if let Some(var) = ready_var {
-                            sub_locals.insert(var.clone(), val);
-                        }
-                        let p = format!("{}/ready", node_path);
-                        let mut branch = self.render_nodes(
-                            comp,
-                            instance_path,
-                            &p,
-                            ready,
-                            &sub_locals,
-                            parent_events,
-                            slot,
-                            demands,
-                            listeners,
-                        );
-                        out.append(&mut branch);
-                    }
-                }
-            }
             UiNode::WhenValue { expr, arms } => {
-                let val = self.eval_chunk_with_demands(
+                let val = self.eval_chunk_with_collectors(
                     instance_path,
                     &comp.name,
+                    None,
                     expr,
                     locals,
                     parent_events,
                     &mut dummy_cmds,
-                    Some(demands),
+                    &mut dummy_routes,
+                    Some(collectors),
                     node_path,
                 );
                 let has_idle_arm = arms.iter().any(|(pat, _)| {
@@ -1056,11 +1337,16 @@ impl Vm {
                     matches!(pat, ValuePattern::Variant { name, .. } if name == "Stale")
                 });
 
-                // Resolve Signal references (Command / Demand) into (variant_name, optional_payload)
                 let signal_discriminant: Option<(&str, Option<Value>)> = match &val {
                     Value::Signal(SignalRef::CommandIdle) => Some(("Idle", None)),
                     Value::Signal(SignalRef::Command(cmd_id)) => {
-                        match self.command_states.get(cmd_id).cloned().unwrap_or(CommandState::Idle) {
+                        self.record_dep(SignalKey::Command(*cmd_id));
+                        match self
+                            .command_states
+                            .get(cmd_id)
+                            .cloned()
+                            .unwrap_or(CommandState::Idle)
+                        {
                             CommandState::Idle => Some(("Idle", None)),
                             CommandState::Running => Some(("Running", None)),
                             CommandState::Succeeded(v) => Some(("Succeeded", Some(v))),
@@ -1072,11 +1358,13 @@ impl Vm {
                         view_key,
                     }) => {
                         let qstate = if let Some(vk) = view_key {
+                            self.record_dep(SignalKey::StreamView(vk.clone()));
                             self.stream_views
                                 .get(vk)
                                 .cloned()
                                 .unwrap_or(QueryState::Pending)
                         } else {
+                            self.record_dep(SignalKey::Demand(demand_id.clone()));
                             self.source_cache
                                 .get(demand_id)
                                 .cloned()
@@ -1138,8 +1426,8 @@ impl Vm {
                             &sub_locals,
                             parent_events,
                             slot,
-                            demands,
-                            listeners,
+                            collectors,
+                            dirty_instances,
                         );
                         out.append(&mut rendered);
                         break;
@@ -1147,6 +1435,7 @@ impl Vm {
                 }
             }
             UiNode::WhenTarget { arms } => {
+                self.record_dep(SignalKey::Target);
                 let named_targets = self.bundle.targets.clone();
                 for (arm_idx, (pred, body)) in arms.iter().enumerate() {
                     if self.target.matches(pred, &named_targets) {
@@ -1159,8 +1448,8 @@ impl Vm {
                             locals,
                             parent_events,
                             slot,
-                            demands,
-                            listeners,
+                            collectors,
+                            dirty_instances,
                         );
                         out.append(&mut rendered);
                         break;
@@ -1169,14 +1458,16 @@ impl Vm {
             }
             UiNode::Let { name, value, body } => {
                 let let_site = format!("{}/let:{}", node_path, name);
-                let val = self.eval_chunk_with_demands(
+                let val = self.eval_chunk_with_collectors(
                     instance_path,
                     &comp.name,
+                    None,
                     value,
                     locals,
                     parent_events,
                     &mut dummy_cmds,
-                    Some(demands),
+                    &mut dummy_routes,
+                    Some(collectors),
                     &let_site,
                 );
                 let mut sub_locals = locals.clone();
@@ -1189,8 +1480,8 @@ impl Vm {
                     &sub_locals,
                     parent_events,
                     slot,
-                    demands,
-                    listeners,
+                    collectors,
+                    dirty_instances,
                 );
                 out.append(&mut rendered);
             }
@@ -1200,14 +1491,16 @@ impl Vm {
                 key_expr,
                 body,
             } => {
-                let list_val = self.eval_chunk_with_demands(
+                let list_val = self.eval_chunk_with_collectors(
                     instance_path,
                     &comp.name,
+                    None,
                     list_expr,
                     locals,
                     parent_events,
                     &mut dummy_cmds,
-                    Some(demands),
+                    &mut dummy_routes,
+                    Some(collectors),
                     node_path,
                 );
                 if let Value::List(items) = list_val {
@@ -1220,10 +1513,12 @@ impl Vm {
                                 self.eval_chunk(
                                     instance_path,
                                     &comp.name,
+                                    None,
                                     k,
                                     &sub_locals,
                                     parent_events,
                                     &mut dummy_cmds,
+                                    &mut dummy_routes,
                                 )
                                 .to_display_string()
                             })
@@ -1237,8 +1532,8 @@ impl Vm {
                             &sub_locals,
                             parent_events,
                             slot,
-                            demands,
-                            listeners,
+                            collectors,
+                            dirty_instances,
                         );
                         out.append(&mut rendered);
                     }
@@ -1249,14 +1544,16 @@ impl Vm {
                 then_branch,
                 else_branch,
             } => {
-                let cond_val = self.eval_chunk_with_demands(
+                let cond_val = self.eval_chunk_with_collectors(
                     instance_path,
                     &comp.name,
+                    None,
                     cond,
                     locals,
                     parent_events,
                     &mut dummy_cmds,
-                    Some(demands),
+                    &mut dummy_routes,
+                    Some(collectors),
                     node_path,
                 );
                 let (suffix, branch) = if cond_val.is_truthy() {
@@ -1273,54 +1570,63 @@ impl Vm {
                     locals,
                     parent_events,
                     slot,
-                    demands,
-                    listeners,
+                    collectors,
+                    dirty_instances,
                 );
                 out.append(&mut rendered);
             }
             UiNode::ComponentRef {
                 name,
+                style_ref,
+                extra_styles,
                 props,
                 events,
                 children,
             } => {
                 if let Some(child_comp) = self.bundle.get_component(name).cloned() {
                     let child_path = format!("{}/{}#{}", node_path, name, sibling_idx);
-                    let mut child_locals = BTreeMap::new();
+                    let mut child_props = BTreeMap::new();
                     for prop_decl in &child_comp.properties {
                         if let Some(def) = &prop_decl.default {
                             let v = self.eval_chunk(
                                 instance_path,
                                 &comp.name,
+                                None,
                                 def,
                                 locals,
                                 parent_events,
                                 &mut dummy_cmds,
+                                &mut dummy_routes,
                             );
-                            child_locals.insert(prop_decl.name.clone(), v);
+                            child_props.insert(prop_decl.name.clone(), v);
                         }
                     }
                     for (pname, pchunk) in props {
                         let prop_site = format!("{}/prop:{}", node_path, pname);
-                        let v = self.eval_chunk_with_demands(
+                        let v = self.eval_chunk_with_collectors(
                             instance_path,
                             &comp.name,
+                            None,
                             pchunk,
                             locals,
                             parent_events,
                             &mut dummy_cmds,
-                            Some(demands),
+                            &mut dummy_routes,
+                            Some(collectors),
                             &prop_site,
                         );
-                        child_locals.insert(pname.clone(), v);
+                        child_props.insert(pname.clone(), v);
                     }
-                    self.ensure_instance_state(&child_comp, &child_path, &child_locals);
-                    self.eval_derived_signals(
-                        &child_comp,
-                        &child_path,
-                        &mut child_locals,
+
+                    let (fwd_classes, fwd_style_props) = self.eval_style_refs(
+                        comp,
+                        instance_path,
+                        style_ref,
+                        extra_styles,
+                        locals,
                         parent_events,
-                        demands,
+                        collectors,
+                        node_path,
                     );
 
                     let mut child_parent_events = BTreeMap::new();
@@ -1337,6 +1643,11 @@ impl Vm {
                             }),
                         );
                     }
+                    let parent_locals_if_events = if events.is_empty() {
+                        None
+                    } else {
+                        Some(locals.clone())
+                    };
 
                     let mut default_nodes = Vec::new();
                     let mut named_nodes: BTreeMap<String, Vec<UiNode>> = BTreeMap::new();
@@ -1363,19 +1674,22 @@ impl Vm {
                         default_nodes,
                         named_nodes,
                     };
-                    let mut rendered = self.render_nodes(
+                    let mut rendered = self.render_component_instance(
                         &child_comp,
                         &child_path,
-                        &child_path,
-                        &child_comp.render,
-                        &child_locals,
-                        &child_parent_events,
+                        Some(instance_path),
+                        child_props,
+                        fwd_classes,
+                        fwd_style_props,
+                        child_parent_events,
+                        parent_locals_if_events,
                         Some(&slot_ctx),
-                        demands,
-                        listeners,
+                        collectors,
+                        dirty_instances,
                     );
                     out.append(&mut rendered);
                 } else if let Some(widget_def) = self.bundle.get_widget(name).cloned() {
+                    self.record_dep(SignalKey::Target);
                     let port_provides = self.active_port_provides_widget(name);
                     if !port_provides && !widget_def.fallback.is_empty() {
                         let p = format!("{}/fallback", node_path);
@@ -1387,23 +1701,39 @@ impl Vm {
                             locals,
                             parent_events,
                             slot,
-                            demands,
-                            listeners,
+                            collectors,
+                            dirty_instances,
                         );
                         out.append(&mut rendered);
                     } else {
                         let id = self.alloc_stable_id(node_path);
                         let mut rendered_attrs = BTreeMap::new();
                         let mut rendered_props = BTreeMap::new();
+                        let (classes, style_props) = self.eval_style_refs(
+                            comp,
+                            instance_path,
+                            style_ref,
+                            extra_styles,
+                            locals,
+                            parent_events,
+                            collectors,
+                            node_path,
+                        );
+                        let mut classes_iter = classes.into_iter();
+                        let style_id = classes_iter.next();
+                        let extra_style_ids: Vec<String> = classes_iter.collect();
+
                         for prop_decl in &widget_def.properties {
                             if let Some(def) = &prop_decl.default {
                                 let v = self.eval_chunk(
                                     instance_path,
                                     &comp.name,
+                                    None,
                                     def,
                                     locals,
                                     parent_events,
                                     &mut dummy_cmds,
+                                    &mut dummy_routes,
                                 );
                                 rendered_attrs.insert(prop_decl.name.clone(), v.to_display_string());
                                 rendered_props.insert(prop_decl.name.clone(), v);
@@ -1411,14 +1741,16 @@ impl Vm {
                         }
                         for (pname, pchunk) in props {
                             let prop_site = format!("{}/wprop:{}", node_path, pname);
-                            let v = self.eval_chunk_with_demands(
+                            let v = self.eval_chunk_with_collectors(
                                 instance_path,
                                 &comp.name,
+                                None,
                                 pchunk,
                                 locals,
                                 parent_events,
                                 &mut dummy_cmds,
-                                Some(demands),
+                                &mut dummy_routes,
+                                Some(collectors),
                                 &prop_site,
                             );
                             rendered_attrs.insert(pname.clone(), v.to_display_string());
@@ -1427,7 +1759,7 @@ impl Vm {
                         let mut event_names = Vec::new();
                         for ev in events {
                             event_names.push(ev.event.clone());
-                            self.handlers.insert(
+                            collectors.handlers.push((
                                 (id, ev.event.clone()),
                                 BoundHandler {
                                     instance_path: instance_path.to_string(),
@@ -1437,7 +1769,7 @@ impl Vm {
                                     parent_events: parent_events.clone(),
                                     chunk: ev.handler.clone(),
                                 },
-                            );
+                            ));
                         }
                         let rendered_children = self.render_nodes(
                             comp,
@@ -1447,15 +1779,15 @@ impl Vm {
                             locals,
                             parent_events,
                             slot,
-                            demands,
-                            listeners,
+                            collectors,
+                            dirty_instances,
                         );
                         out.push(RenderedNode::Element {
                             id,
                             tag: name.clone(),
-                            style_id: None,
-                            extra_style_ids: Vec::new(),
-                            style_props: BTreeMap::new(),
+                            style_id,
+                            extra_style_ids,
+                            style_props,
                             attrs: rendered_attrs,
                             props: rendered_props,
                             events: event_names,
@@ -1473,14 +1805,14 @@ impl Vm {
                         i,
                         ev.spec.as_deref().unwrap_or("")
                     );
-                    listeners.insert(
+                    collectors.listeners.insert(
                         lid.clone(),
                         ActiveListener {
                             kind: ev.kind.clone(),
                             spec: ev.spec.clone(),
                         },
                     );
-                    self.host_handlers.insert(
+                    collectors.host_handlers.push((
                         lid,
                         BoundHandler {
                             instance_path: instance_path.to_string(),
@@ -1490,7 +1822,7 @@ impl Vm {
                             parent_events: parent_events.clone(),
                             chunk: ev.handler.clone(),
                         },
-                    );
+                    ));
                 }
             }
             UiNode::Slot { name } => {
@@ -1508,8 +1840,8 @@ impl Vm {
                         &ctx.locals,
                         &ctx.parent_events,
                         None,
-                        demands,
-                        listeners,
+                        collectors,
+                        dirty_instances,
                     );
                     out.append(&mut rendered);
                 }
@@ -1518,11 +1850,15 @@ impl Vm {
         }
     }
 
-    fn normalize_tag_for_active_port(&self, tag: &str) -> String {
-        if let Some(pdef) = self.bundle.get_port(&self.target.port) {
-            if let Some(mapped) = pdef.normalizes.get(tag) {
-                return mapped.clone();
-            }
+    fn normalize_tag_for_active_port(&mut self, tag: &str) -> String {
+        let mapped = self
+            .bundle
+            .get_port(&self.target.port)
+            .and_then(|pdef| pdef.normalizes.get(tag))
+            .cloned();
+        if let Some(m) = mapped {
+            self.record_dep(SignalKey::Target);
+            return m;
         }
         tag.to_string()
     }
@@ -1531,7 +1867,6 @@ impl Vm {
         if let Some(pdef) = self.bundle.get_port(&self.target.port) {
             return pdef.widgets.contains(widget_name);
         }
-        // If no custom PortDef is declared for this target, assume host handles it unless a fallback was requested via PortDef
         true
     }
 
@@ -1544,37 +1879,44 @@ impl Vm {
         DemandKind::Query
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_chunk(
         &mut self,
         instance_path: &str,
         comp_name: &str,
+        active_store: Option<&str>,
         chunk: &Chunk,
         locals: &BTreeMap<String, Value>,
         parent_events: &BTreeMap<String, Box<BoundHandler>>,
         commands: &mut Vec<CommandInvoke>,
+        routes: &mut Vec<RouteOp>,
     ) -> Value {
-        self.eval_chunk_with_demands(
+        self.eval_chunk_with_collectors(
             instance_path,
             comp_name,
+            active_store,
             chunk,
             locals,
             parent_events,
             commands,
+            routes,
             None,
             instance_path,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn eval_chunk_with_demands(
+    fn eval_chunk_with_collectors(
         &mut self,
         instance_path: &str,
         comp_name: &str,
+        active_store: Option<&str>,
         chunk: &Chunk,
         locals: &BTreeMap<String, Value>,
         parent_events: &BTreeMap<String, Box<BoundHandler>>,
         commands: &mut Vec<CommandInvoke>,
-        mut demands: Option<&mut BTreeMap<String, ActiveDemand>>,
+        routes: &mut Vec<RouteOp>,
+        mut collectors: Option<&mut RenderCollectors>,
         eval_site: &str,
     ) -> Value {
         let mut stack: Vec<Value> = Vec::new();
@@ -1585,29 +1927,33 @@ impl Vm {
             match &chunk.ops[ip] {
                 Op::PushConst(v) => stack.push(v.clone()),
                 Op::LoadVar(name) => {
-                    let val = mut_locals
-                        .get(name)
-                        .or_else(|| {
-                            self.instance_state
-                                .get(instance_path)
-                                .and_then(|m| m.get(name))
-                        })
+                    let val = if let Some(v) = mut_locals.get(name) {
+                        v.clone()
+                    } else if let Some(st_name) = active_store {
+                        self.read_store_signal(st_name, name, commands, routes)
+                    } else if let Some(v) = self
+                        .instance_state
+                        .get(instance_path)
+                        .and_then(|m| m.get(name))
                         .cloned()
-                        .unwrap_or_else(|| {
-                            // Enum variant literal fallback (e.g. `Critical` -> Value::String("Critical"))
-                            if self
-                                .bundle
-                                .enums
-                                .iter()
-                                .any(|e| e.variants.iter().any(|v| v == name))
-                            {
-                                Value::String(name.clone())
-                            } else if name == "Idle" {
-                                Value::Signal(SignalRef::CommandIdle)
-                            } else {
-                                Value::Null
-                            }
-                        });
+                    {
+                        self.record_dep(SignalKey::LocalState(
+                            instance_path.to_string(),
+                            name.clone(),
+                        ));
+                        v
+                    } else if self
+                        .bundle
+                        .enums
+                        .iter()
+                        .any(|e| e.variants.iter().any(|v| v == name))
+                    {
+                        Value::String(name.clone())
+                    } else if name == "Idle" {
+                        Value::Signal(SignalRef::CommandIdle)
+                    } else {
+                        Value::Null
+                    };
                     stack.push(val);
                 }
                 Op::StoreLocal(name) => {
@@ -1616,39 +1962,103 @@ impl Vm {
                 }
                 Op::StoreState(name) => {
                     let val = stack.pop().unwrap_or(Value::Null);
-                    self.instance_state
-                        .entry(instance_path.to_string())
-                        .or_default()
-                        .insert(name.clone(), val.clone());
+                    if let Some(st_name) = active_store {
+                        self.write_store_signal(st_name, name, val.clone());
+                    } else {
+                        let map = self
+                            .instance_state
+                            .entry(instance_path.to_string())
+                            .or_default();
+                        if map.get(name) != Some(&val) {
+                            map.insert(name.clone(), val.clone());
+                            self.mark_dirty(SignalKey::LocalState(
+                                instance_path.to_string(),
+                                name.clone(),
+                            ));
+                        }
+                    }
                     stack.push(val);
                 }
                 Op::StoreStateIndex(name) => {
                     let val = stack.pop().unwrap_or(Value::Null);
                     let key = stack.pop().unwrap_or(Value::Null);
-                    let entry = self
-                        .instance_state
-                        .entry(instance_path.to_string())
-                        .or_default()
-                        .entry(name.clone())
-                        .or_insert_with(|| Value::Map(BTreeMap::new()));
-                    match entry {
-                        Value::Map(map) => {
-                            map.insert(key.to_display_string(), val.clone());
-                        }
-                        Value::List(list) => {
-                            if let Value::Int(i) = key {
-                                if i >= 0 && (i as usize) < list.len() {
-                                    list[i as usize] = val.clone();
-                                }
-                            }
-                        }
-                        _ => {
-                            let mut map = BTreeMap::new();
-                            map.insert(key.to_display_string(), val.clone());
-                            *entry = Value::Map(map);
+                    if let Some(st_name) = active_store {
+                        self.write_store_signal_index(st_name, name, key, val.clone());
+                    } else {
+                        let entry = self
+                            .instance_state
+                            .entry(instance_path.to_string())
+                            .or_default()
+                            .entry(name.clone())
+                            .or_insert_with(|| Value::Map(BTreeMap::new()));
+                        let changed = mutate_indexed(entry, key, val.clone());
+                        if changed {
+                            self.mark_dirty(SignalKey::LocalState(
+                                instance_path.to_string(),
+                                name.clone(),
+                            ));
                         }
                     }
                     stack.push(val);
+                }
+                Op::LoadStoreSignal { store, field } => {
+                    let v = self.read_store_signal(store, field, commands, routes);
+                    stack.push(v);
+                }
+                Op::StoreStoreSignal { store, field } => {
+                    let val = stack.pop().unwrap_or(Value::Null);
+                    self.write_store_signal(store, field, val.clone());
+                    stack.push(val);
+                }
+                Op::StoreStoreSignalIndex { store, field } => {
+                    let val = stack.pop().unwrap_or(Value::Null);
+                    let key = stack.pop().unwrap_or(Value::Null);
+                    self.write_store_signal_index(store, field, key, val.clone());
+                    stack.push(val);
+                }
+                Op::CallStoreAction {
+                    store,
+                    action,
+                    arg_count,
+                } => {
+                    let start = stack.len().saturating_sub(*arg_count);
+                    let args: Vec<Value> = stack.drain(start..).collect();
+                    self.ensure_store_state(store);
+                    let act_def = self
+                        .bundle
+                        .get_store(store)
+                        .and_then(|s| s.actions.iter().find(|a| a.name == *action))
+                        .cloned();
+                    let res = if let Some(act) = act_def {
+                        let mut act_locals = BTreeMap::new();
+                        for (i, p) in act.params.iter().enumerate() {
+                            let v = args
+                                .get(i)
+                                .cloned()
+                                .or_else(|| p.default.clone())
+                                .unwrap_or(Value::Null);
+                            act_locals.insert(p.name.clone(), v);
+                        }
+                        let empty_events = BTreeMap::new();
+                        self.eval_chunk(
+                            instance_path,
+                            comp_name,
+                            Some(store),
+                            &act.body,
+                            &act_locals,
+                            &empty_events,
+                            commands,
+                            routes,
+                        )
+                    } else {
+                        Value::Null
+                    };
+                    stack.push(res);
+                }
+                Op::LoadThemeToken(tok) => {
+                    self.record_dep(SignalKey::Target);
+                    let val = self.resolve_theme_token(tok);
+                    stack.push(Value::String(val));
                 }
                 Op::GetField(field) => {
                     let target = stack.pop().unwrap_or(Value::Null);
@@ -1863,13 +2273,16 @@ impl Vm {
                         }
                         let empty_events = BTreeMap::new();
                         let mut dummy_cmds = Vec::new();
+                        let mut dummy_routes = Vec::new();
                         self.eval_chunk(
                             instance_path,
                             comp_name,
+                            None,
                             &fdef.body,
                             &fn_locals,
                             &empty_events,
                             &mut dummy_cmds,
+                            &mut dummy_routes,
                         )
                     } else {
                         Value::Null
@@ -1882,6 +2295,100 @@ impl Vm {
                     let recv = stack.pop().unwrap_or(Value::Null);
                     stack.push(eval_builtin_method(&recv, name, &args));
                 }
+                Op::ListTransform { kind, param, body } => {
+                    let recv = stack.pop().unwrap_or(Value::Null);
+                    let res = match recv {
+                        Value::List(items) => {
+                            let mut eval_item = |vm: &mut Self, item: &Value| -> Value {
+                                let mut sub = mut_locals.clone();
+                                sub.insert(param.clone(), item.clone());
+                                vm.eval_chunk(
+                                    instance_path,
+                                    comp_name,
+                                    active_store,
+                                    body,
+                                    &sub,
+                                    parent_events,
+                                    commands,
+                                    routes,
+                                )
+                            };
+                            match kind {
+                                ListTransformKind::Filter => {
+                                    let mut out = Vec::new();
+                                    for item in items {
+                                        if eval_item(self, &item).is_truthy() {
+                                            out.push(item);
+                                        }
+                                    }
+                                    Value::List(out)
+                                }
+                                ListTransformKind::Map => {
+                                    let mut out = Vec::with_capacity(items.len());
+                                    for item in items {
+                                        out.push(eval_item(self, &item));
+                                    }
+                                    Value::List(out)
+                                }
+                                ListTransformKind::SortBy | ListTransformKind::SortByDesc => {
+                                    let mut keyed: Vec<(Value, Value)> = items
+                                        .into_iter()
+                                        .map(|item| {
+                                            let k = eval_item(self, &item);
+                                            (k, item)
+                                        })
+                                        .collect();
+                                    keyed.sort_by(|(ka, _), (kb, _)| {
+                                        let ord = compare_values(ka, kb);
+                                        if matches!(kind, ListTransformKind::SortByDesc) {
+                                            ord.reverse()
+                                        } else {
+                                            ord
+                                        }
+                                    });
+                                    Value::List(keyed.into_iter().map(|(_, v)| v).collect())
+                                }
+                                ListTransformKind::Find => {
+                                    let mut found = Value::Null;
+                                    for item in items {
+                                        if eval_item(self, &item).is_truthy() {
+                                            found = item;
+                                            break;
+                                        }
+                                    }
+                                    found
+                                }
+                                ListTransformKind::Any => {
+                                    let mut any = false;
+                                    for item in items {
+                                        if eval_item(self, &item).is_truthy() {
+                                            any = true;
+                                            break;
+                                        }
+                                    }
+                                    Value::Bool(any)
+                                }
+                                ListTransformKind::All => {
+                                    let mut all = true;
+                                    for item in items {
+                                        if !eval_item(self, &item).is_truthy() {
+                                            all = false;
+                                            break;
+                                        }
+                                    }
+                                    Value::Bool(all)
+                                }
+                            }
+                        }
+                        _ => match kind {
+                            ListTransformKind::Any => Value::Bool(false),
+                            ListTransformKind::All => Value::Bool(true),
+                            ListTransformKind::Find => Value::Null,
+                            _ => Value::List(Vec::new()),
+                        },
+                    };
+                    stack.push(res);
+                }
                 Op::EmitEvent { event, arg_count } => {
                     let start = stack.len().saturating_sub(*arg_count);
                     let args: Vec<Value> = stack.drain(start..).collect();
@@ -1891,7 +2398,7 @@ impl Vm {
                         _ => Value::List(args),
                     };
                     if let Some(bound) = parent_events.get(event) {
-                        self.run_bound_handler(bound, payload, commands);
+                        self.run_bound_handler(bound, payload, commands, routes);
                     }
                 }
                 Op::InvokeCommand {
@@ -1913,6 +2420,7 @@ impl Vm {
                     let cmd_id = self.next_command_id;
                     self.next_command_id += 1;
                     self.command_states.insert(cmd_id, CommandState::Running);
+                    self.mark_dirty(SignalKey::Command(cmd_id));
                     self.pending_commands.insert(
                         cmd_id,
                         PendingCommand {
@@ -1951,8 +2459,8 @@ impl Vm {
                     }
                     let kind = self.demand_kind_for(source, query);
                     let demand_id = make_demand_id(source, query, &eval_args);
-                    if let Some(dmap) = demands.as_deref_mut() {
-                        dmap.insert(
+                    if let Some(col) = collectors.as_deref_mut() {
+                        col.demands.insert(
                             demand_id.clone(),
                             ActiveDemand {
                                 kind,
@@ -1964,16 +2472,20 @@ impl Vm {
                     }
                     let view_key = if !stream_ops.is_empty() {
                         let vk = format!("{}|{}@{}", demand_id, eval_site, ip);
+                        let sc = StreamConsumer {
+                            view_key: vk.clone(),
+                            instance_path: instance_path.to_string(),
+                            comp_name: comp_name.to_string(),
+                            locals: mut_locals.clone(),
+                            ops: stream_ops.clone(),
+                        };
+                        if let Some(col) = collectors.as_deref_mut() {
+                            col.stream_consumers.push((demand_id.clone(), sc.clone()));
+                        }
                         self.stream_consumers
                             .entry(demand_id.clone())
                             .or_default()
-                            .push(StreamConsumer {
-                                view_key: vk.clone(),
-                                instance_path: instance_path.to_string(),
-                                comp_name: comp_name.to_string(),
-                                locals: mut_locals.clone(),
-                                ops: stream_ops.clone(),
-                            });
+                            .push(sc);
                         if !self.stream_views.contains_key(&vk) {
                             if let Some(QueryState::Ready(v)) =
                                 self.source_cache.get(&demand_id).cloned()
@@ -1991,9 +2503,11 @@ impl Vm {
                     }));
                 }
                 Op::LoadRoutePath => {
+                    self.record_dep(SignalKey::Route);
                     stack.push(Value::String(self.route.path.clone()));
                 }
                 Op::LoadRouteParam(key) => {
+                    self.record_dep(SignalKey::Route);
                     let v = self
                         .route
                         .params
@@ -2002,6 +2516,23 @@ impl Vm {
                         .map(Value::String)
                         .unwrap_or(Value::Null);
                     stack.push(v);
+                }
+                Op::NavigateRoute { replace } => {
+                    let path = stack.pop().unwrap_or(Value::Null).to_display_string();
+                    if self.route.path != path {
+                        self.route.path = path.clone();
+                        self.mark_dirty(SignalKey::Route);
+                    }
+                    routes.push(RouteOp::Navigate {
+                        path,
+                        replace: *replace,
+                    });
+                    stack.push(Value::Null);
+                }
+                Op::MatchRoute => {
+                    self.record_dep(SignalKey::Route);
+                    let pat = stack.pop().unwrap_or(Value::Null).to_display_string();
+                    stack.push(Value::Bool(route_matches_pattern(&self.route.path, &pat)));
                 }
                 Op::Pop => {
                     stack.pop();
@@ -2013,9 +2544,81 @@ impl Vm {
         stack.pop().unwrap_or(Value::Null)
     }
 
-    /// Evaluates reactive inspection fields on `Value::Signal(...)`
-    /// (`.isIdle`, `.isRunning`, `.isSucceeded`, `.isFailed`, `.isPending`, `.isReady`, `.isStale`, `.value`, `.error`, `.state`).
-    fn eval_signal_field(&self, sref: &SignalRef, field: &str) -> Value {
+    fn read_store_signal(
+        &mut self,
+        store: &str,
+        field: &str,
+        commands: &mut Vec<CommandInvoke>,
+        routes: &mut Vec<RouteOp>,
+    ) -> Value {
+        self.ensure_store_state(store);
+        if let Some(st_def) = self.bundle.get_store(store).cloned() {
+            if let Some(d) = st_def.derived.iter().find(|d| d.name == field) {
+                if let Some(ch) = &d.default {
+                    let empty_locals = BTreeMap::new();
+                    let empty_events = BTreeMap::new();
+                    return self.eval_chunk(
+                        "root",
+                        "",
+                        Some(store),
+                        ch,
+                        &empty_locals,
+                        &empty_events,
+                        commands,
+                        routes,
+                    );
+                }
+            }
+        }
+        self.record_dep(SignalKey::StoreSignal(store.to_string(), field.to_string()));
+        self.store_state
+            .get(store)
+            .and_then(|m| m.get(field))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    fn write_store_signal(&mut self, store: &str, field: &str, val: Value) {
+        self.ensure_store_state(store);
+        let map = self.store_state.entry(store.to_string()).or_default();
+        if map.get(field) != Some(&val) {
+            map.insert(field.to_string(), val);
+            self.mark_dirty(SignalKey::StoreSignal(store.to_string(), field.to_string()));
+        }
+    }
+
+    fn write_store_signal_index(&mut self, store: &str, field: &str, key: Value, val: Value) {
+        self.ensure_store_state(store);
+        let entry = self
+            .store_state
+            .entry(store.to_string())
+            .or_default()
+            .entry(field.to_string())
+            .or_insert_with(|| Value::Map(BTreeMap::new()));
+        if mutate_indexed(entry, key, val) {
+            self.mark_dirty(SignalKey::StoreSignal(store.to_string(), field.to_string()));
+        }
+    }
+
+    fn resolve_theme_token(&self, tok: &str) -> String {
+        let mut resolved = String::new();
+        for theme in &self.bundle.themes {
+            if let Some(v) = theme.tokens.get(tok) {
+                resolved = v.clone();
+            }
+            for rule in &theme.rules {
+                if self.target.matches(&rule.predicate, &self.bundle.targets) {
+                    if let Some(v) = rule.tokens.get(tok) {
+                        resolved = v.clone();
+                    }
+                }
+            }
+        }
+        resolved
+    }
+
+    /// Evaluates reactive inspection fields on `Value::Signal(...)` while recording exact dependencies.
+    fn eval_signal_field(&mut self, sref: &SignalRef, field: &str) -> Value {
         match sref {
             SignalRef::CommandIdle => match field {
                 "isIdle" => Value::Bool(true),
@@ -2025,6 +2628,7 @@ impl Vm {
                 _ => Value::Null,
             },
             SignalRef::Command(cmd_id) => {
+                self.record_dep(SignalKey::Command(*cmd_id));
                 let cstate = self
                     .command_states
                     .get(cmd_id)
@@ -2050,11 +2654,13 @@ impl Vm {
                 view_key,
             } => {
                 let qstate = if let Some(vk) = view_key {
+                    self.record_dep(SignalKey::StreamView(vk.clone()));
                     self.stream_views
                         .get(vk)
                         .cloned()
                         .unwrap_or(QueryState::Pending)
                 } else {
+                    self.record_dep(SignalKey::Demand(demand_id.clone()));
                     self.source_cache
                         .get(demand_id)
                         .cloned()
@@ -2075,6 +2681,112 @@ impl Vm {
                     _ => Value::Null,
                 }
             }
+        }
+    }
+}
+
+fn mutate_indexed(entry: &mut Value, key: Value, val: Value) -> bool {
+    match entry {
+        Value::Map(map) => {
+            let k = key.to_display_string();
+            if map.get(&k) != Some(&val) {
+                map.insert(k, val);
+                true
+            } else {
+                false
+            }
+        }
+        Value::List(list) => {
+            if let Value::Int(i) = key {
+                if i >= 0 && (i as usize) < list.len() && list[i as usize] != val {
+                    list[i as usize] = val;
+                    return true;
+                }
+            }
+            false
+        }
+        _ => {
+            let mut map = BTreeMap::new();
+            map.insert(key.to_display_string(), val);
+            *entry = Value::Map(map);
+            true
+        }
+    }
+}
+
+fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+        _ => a.to_display_string().cmp(&b.to_display_string()),
+    }
+}
+
+fn route_matches_pattern(path: &str, pattern: &str) -> bool {
+    let p_segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let pat_segs: Vec<&str> = pattern.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    if p_segs.len() != pat_segs.len() {
+        return false;
+    }
+    for (ps, pats) in p_segs.iter().zip(pat_segs.iter()) {
+        if pats.starts_with(':') || *pats == "*" {
+            continue;
+        }
+        if ps != pats {
+            return false;
+        }
+    }
+    true
+}
+
+fn css_var_slug(prop: &str) -> String {
+    prop.chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' { c } else { '-' })
+        .collect()
+}
+
+fn component_contains_slot(nodes: &[UiNode]) -> bool {
+    for n in nodes {
+        match n {
+            UiNode::Slot { .. } => return true,
+            UiNode::Element { children, .. }
+            | UiNode::ComponentRef { children, .. }
+            | UiNode::SlotFill { children, .. }
+            | UiNode::Let { body: children, .. }
+            | UiNode::For { body: children, .. } => {
+                if component_contains_slot(children) {
+                    return true;
+                }
+            }
+            UiNode::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                if component_contains_slot(then_branch) || component_contains_slot(else_branch) {
+                    return true;
+                }
+            }
+            UiNode::WhenValue { arms, .. } => {
+                if arms.iter().any(|(_, b)| component_contains_slot(b)) {
+                    return true;
+                }
+            }
+            UiNode::WhenTarget { arms } => {
+                if arms.iter().any(|(_, b)| component_contains_slot(b)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn collect_rendered_node_ids(nodes: &[RenderedNode], out: &mut BTreeSet<u32>) {
+    for n in nodes {
+        out.insert(n.id());
+        if let RenderedNode::Element { children, .. } = n {
+            collect_rendered_node_ids(children, out);
         }
     }
 }
@@ -2136,6 +2848,11 @@ fn eval_builtin_method(recv: &Value, name: &str, args: &[Value]) -> Value {
                 .collect::<Vec<_>>()
                 .join(&sep);
             Value::String(joined)
+        }
+        (Value::List(l), "push" | "append") => {
+            let mut next = l.clone();
+            next.push(args.first().cloned().unwrap_or(Value::Null));
+            Value::List(next)
         }
         (Value::String(s), "len" | "length") => Value::Int(s.chars().count() as i64),
         (Value::String(s), "isEmpty") => Value::Bool(s.is_empty()),
@@ -2316,7 +3033,6 @@ fn diff_children(
     let old_map: BTreeMap<u32, &RenderedNode> = ochildren.iter().map(|n| (n.id(), n)).collect();
     let new_ids: BTreeSet<u32> = nchildren.iter().map(RenderedNode::id).collect();
 
-    // 1. Remove departed children and track surviving order
     let mut current_order: Vec<u32> = Vec::with_capacity(ochildren.len());
     for old_child in ochildren {
         let oid = old_child.id();
@@ -2327,7 +3043,6 @@ fn diff_children(
         }
     }
 
-    // 2. Walk desired order: diff existing (moving if reordered), insert/append new
     for (target_idx, new_child) in nchildren.iter().enumerate() {
         let nid = new_child.id();
         if let Some(old_child) = old_map.get(&nid) {

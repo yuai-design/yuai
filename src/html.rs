@@ -7,76 +7,146 @@ const VOID_TAGS: &[&str] = &[
     "track", "wbr",
 ];
 
-/// Lower a renderer-agnostic `Bundle`'s structured `StyleDef`s (including `when target` rules)
+/// Lower a renderer-agnostic `Bundle`'s themes and structured `StyleDef`s (including `when target` rules)
 /// into a static CSS stylesheet with native `@media` queries for Web hosts.
 pub fn compile_css(bundle: &Bundle) -> String {
     let mut css = String::new();
-    for comp in &bundle.components {
-        for style in &comp.styles {
-            if !style.props.is_empty() {
-                css.push('.');
-                css.push_str(&style.class_name);
-                css.push_str(" {\n");
-                write_css_props(&style.props, "  ", &mut css);
-                css.push_str("}\n");
+    // 1. Design system theme tokens (`theme { ... }`)
+    for theme in &bundle.themes {
+        if !theme.tokens.is_empty() {
+            css.push_str(":root {\n");
+            for (k, v) in &theme.tokens {
+                css.push_str(&format!("  --y-theme-{}: {};\n", css_var_slug(k), v));
             }
-            for rule in &style.rules {
-                match lower_web_media(&rule.predicate, &bundle.targets) {
-                    WebMedia::Never => {}
-                    WebMedia::Always => {
-                        css.push('.');
-                        css.push_str(&style.class_name);
-                        css.push_str(" {\n");
-                        write_css_props(&rule.props, "  ", &mut css);
-                        css.push_str("}\n");
+            css.push_str("}\n");
+        }
+        for rule in &theme.rules {
+            match lower_web_media(&rule.predicate, &bundle.targets) {
+                WebMedia::Never => {}
+                WebMedia::Always => {
+                    css.push_str(":root {\n");
+                    for (k, v) in &rule.tokens {
+                        css.push_str(&format!("  --y-theme-{}: {};\n", css_var_slug(k), v));
                     }
-                    WebMedia::Media(query) => {
-                        css.push_str(&format!("@media {} {{\n", query));
-                        css.push_str(&format!("  .{} {{\n", style.class_name));
-                        write_css_props(&rule.props, "    ", &mut css);
-                        css.push_str("  }\n}\n");
+                    css.push_str("}\n");
+                }
+                WebMedia::Media(query) => {
+                    css.push_str(&format!("@media {} {{\n  :root {{\n", query));
+                    for (k, v) in &rule.tokens {
+                        css.push_str(&format!("    --y-theme-{}: {};\n", css_var_slug(k), v));
                     }
+                    css.push_str("  }\n}\n");
                 }
             }
-            for srule in &style.state_rules {
-                let pseudo = match srule.state.as_str() {
-                    "hover" => ":hover",
-                    "focus" => ":focus-visible",
-                    "active" => ":active",
-                    "disabled" => ":disabled",
-                    other => {
-                        css.push_str(&format!(".{}:{} {{\n", style.class_name, other));
-                        write_css_props(&srule.props, "  ", &mut css);
-                        css.push_str("}\n");
-                        continue;
-                    }
-                };
-                css.push_str(&format!(".{}{} {{\n", style.class_name, pseudo));
-                write_css_props(&srule.props, "  ", &mut css);
-                css.push_str("}\n");
+        }
+    }
+
+    // 2. Module-level shared styles + component-local styles
+    let all_styles = bundle
+        .styles
+        .iter()
+        .chain(bundle.components.iter().flat_map(|c| c.styles.iter()));
+
+    for style in all_styles {
+        let style_slug = css_var_slug(&style.name);
+        if !style.props.is_empty() {
+            css.push('.');
+            css.push_str(&style.class_name);
+            css.push_str(" {\n");
+            write_css_props(&style.props, &style_slug, "  ", &mut css);
+            css.push_str("}\n");
+        }
+        for rule in &style.rules {
+            match lower_web_media(&rule.predicate, &bundle.targets) {
+                WebMedia::Never => {}
+                WebMedia::Always => {
+                    css.push('.');
+                    css.push_str(&style.class_name);
+                    css.push_str(" {\n");
+                    write_css_props(&rule.props, &style_slug, "  ", &mut css);
+                    css.push_str("}\n");
+                }
+                WebMedia::Media(query) => {
+                    css.push_str(&format!("@media {} {{\n", query));
+                    css.push_str(&format!("  .{} {{\n", style.class_name));
+                    write_css_props(&rule.props, &style_slug, "    ", &mut css);
+                    css.push_str("  }\n}\n");
+                }
             }
+        }
+        for srule in &style.state_rules {
+            let pseudo = match srule.state.as_str() {
+                "hover" => ":hover",
+                "focus" => ":focus-visible",
+                "active" => ":active",
+                "disabled" => ":disabled",
+                other => {
+                    css.push_str(&format!(".{}:{} {{\n", style.class_name, other));
+                    write_css_props(&srule.props, &style_slug, "  ", &mut css);
+                    css.push_str("}\n");
+                    continue;
+                }
+            };
+            css.push_str(&format!(".{}{} {{\n", style.class_name, pseudo));
+            write_css_props(&srule.props, &style_slug, "  ", &mut css);
+            css.push_str("}\n");
         }
     }
     css
 }
 
-fn write_css_props(props: &[StyleProp], indent: &str, css: &mut String) {
+fn write_css_props(props: &[StyleProp], style_slug: &str, indent: &str, css: &mut String) {
     for prop in props {
         let css_name = map_css_prop_name(&prop.name);
         match &prop.value {
             StyleValue::Static(val) => {
-                css.push_str(&format!("{}{}: {};\n", indent, css_name, val));
+                let resolved = expand_css_theme_tokens(val);
+                css.push_str(&format!("{}{}: {};\n", indent, css_name, resolved));
             }
             StyleValue::Dynamic(_) => {
                 css.push_str(&format!(
-                    "{}{}: var(--y-{});\n",
+                    "{}{}: var(--y-{}--{});\n",
                     indent,
                     css_name,
+                    style_slug,
                     css_var_slug(&prop.name)
                 ));
             }
         }
     }
+}
+
+/// Replace `$token` references inside CSS property values with `var(--y-theme-token)`.
+fn expand_css_theme_tokens(val: &str) -> String {
+    if !val.contains('$') {
+        return val.to_string();
+    }
+    let mut out = String::with_capacity(val.len() + 16);
+    let bytes = val.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-')
+            {
+                j += 1;
+            }
+            if j > start {
+                let tok = &val[start..j];
+                out.push_str("var(--y-theme-");
+                out.push_str(&css_var_slug(tok));
+                out.push(')');
+                i = j;
+                continue;
+            }
+        }
+        let ch = val[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn map_css_prop_name(name: &str) -> &str {
@@ -251,6 +321,18 @@ pub fn render_ssr_fragment(
     out
 }
 
+const BOOLEAN_HTML_ATTRS: &[&str] = &[
+    "disabled",
+    "checked",
+    "readonly",
+    "hidden",
+    "selected",
+    "autofocus",
+    "required",
+    "multiple",
+    "open",
+];
+
 fn render_node_html(node: &RenderedNode, out: &mut String) {
     match node {
         RenderedNode::Text { id, text } => {
@@ -267,7 +349,7 @@ fn render_node_html(node: &RenderedNode, out: &mut String) {
             extra_style_ids,
             style_props,
             attrs,
-            props: _,
+            props,
             events,
             children,
         } => {
@@ -326,6 +408,19 @@ fn render_node_html(node: &RenderedNode, out: &mut String) {
                     "tooltip" => "title",
                     other => other,
                 };
+                if BOOLEAN_HTML_ATTRS.contains(&html_attr) {
+                    let is_true = match props.get(k) {
+                        Some(crate::value::Value::Bool(b)) => *b,
+                        Some(crate::value::Value::Null) => false,
+                        Some(other) => other.is_truthy(),
+                        None => !v.is_empty() && v != "false",
+                    };
+                    if is_true {
+                        out.push(' ');
+                        out.push_str(html_attr);
+                    }
+                    continue;
+                }
                 out.push(' ');
                 out.push_str(html_attr);
                 out.push_str("=\"");

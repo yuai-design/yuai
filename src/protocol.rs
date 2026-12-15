@@ -286,6 +286,28 @@ impl ListenerOp {
     }
 }
 
+/// Navigation intent emitted by `Route.go(...)` / `Route.replace(...)` so hosts sync URL/tabs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RouteOp {
+    Navigate {
+        path: String,
+        replace: bool,
+    },
+}
+
+impl RouteOp {
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            RouteOp::Navigate { path, replace } => serde_json::json!({
+                "op": "navigate",
+                "path": path,
+                "replace": replace,
+            }),
+        }
+    }
+}
+
 /// Output produced by every VM step (init or dispatch).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OutputBatch {
@@ -294,6 +316,8 @@ pub struct OutputBatch {
     pub commands: Vec<CommandInvoke>,
     #[serde(default)]
     pub listeners: Vec<ListenerOp>,
+    #[serde(default)]
+    pub routes: Vec<RouteOp>,
 }
 
 impl OutputBatch {
@@ -303,6 +327,7 @@ impl OutputBatch {
             "demands": self.demands.iter().map(DemandOp::to_json).collect::<Vec<_>>(),
             "commands": self.commands.iter().map(CommandInvoke::to_json).collect::<Vec<_>>(),
             "listeners": self.listeners.iter().map(ListenerOp::to_json).collect::<Vec<_>>(),
+            "routes": self.routes.iter().map(RouteOp::to_json).collect::<Vec<_>>(),
         })
     }
 }
@@ -644,6 +669,9 @@ pub struct Snapshot {
     pub target: Target,
     /// Per-instance component state keyed by hierarchical instance path (e.g. "root", "root/Card#0").
     pub instance_state: BTreeMap<String, BTreeMap<String, Value>>,
+    /// Shared reactive `store` state keyed by store name.
+    #[serde(default)]
+    pub store_state: BTreeMap<String, BTreeMap<String, Value>>,
     pub source_cache: BTreeMap<String, QueryState>,
     #[serde(default)]
     pub stream_views: BTreeMap<String, QueryState>,

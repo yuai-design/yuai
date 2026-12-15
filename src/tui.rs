@@ -29,7 +29,8 @@ fn resolve_styles(
         }
     }
     for (k, v) in overrides {
-        map.insert(k.clone(), v.clone());
+        let base_key = k.rsplit("--").next().unwrap_or(k);
+        map.insert(base_key.to_string(), v.clone());
     }
     map
 }
