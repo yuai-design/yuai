@@ -1,0 +1,7 @@
+/target
+/packages/yuai/pkg
+/packages/yuai/dist
+/packages/yuai/node_modules
+*.ybc
+*.ysnap
+.DS_Store

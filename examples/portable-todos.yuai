@@ -1,0 +1,60 @@
+target compact = form(mobile) || width < 640
+
+schema Todo {
+  id: ID
+  title: String
+  done: Bool
+}
+
+source Todos {
+  query list(filter: String = "") : List(Todo)
+  command toggle(id: ID) : Result(Todo, String)
+}
+
+component PortableTodos {
+  state filter : String = ""
+
+  style card {
+    border: 1px solid gray;
+    padding: 1rem;
+    gap: 0.5rem;
+
+    when target {
+      port(ios)    => { corner-radius: 16px; padding: 1.25rem; }
+      port(macos)  => { corner-radius: 10px; }
+      port(tui)    => { border: single; padding: 0; }
+      compact      => { gap: 0.25rem; }
+      scheme(dark) => { background: #1c1c1e; }
+    }
+  }
+
+  style item(done: Bool) {
+    color: #{done ? "gray" : "green"};
+    text-decoration: #{done ? "line-through" : "none"};
+  }
+
+  fun render {
+    <Column::card>
+      {when target {
+        port(ios) => <Heading>"Yuai Todos (iOS)"</Heading>
+        port(macos) => <Heading>"Yuai Todos (macOS)"</Heading>
+        port(tui) => <Heading>"Yuai Todos (Terminal)"</Heading>
+        form(mobile) => <Heading>"Yuai Todos (Mobile Web)"</Heading>
+        _ => <Heading>"Yuai Todos (Web)"</Heading>
+      }}
+      <Input value={filter} onInput={v => filter = v} placeholder="Filter todos..." />
+      {when Todos.list(filter: filter) {
+        Pending => <Text>"Loading..."</Text>
+        Failed(err) => <Text>"Error: #{err}"</Text>
+        Ready(todos) =>
+          <List>
+            {for todo of todos key todo.id {
+              <Item::item(todo.done) onClick={Todos.toggle(id: todo.id)}>
+                {todo.title}
+              </Item>
+            }}
+          </List>
+      }}
+    </Column>
+  }
+}

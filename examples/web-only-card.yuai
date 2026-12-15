@@ -1,0 +1,16 @@
+component WebCard {
+  style card {
+    padding: 1rem;
+    gap: 0.5rem;
+    corner-radius: 12px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+    backdrop-filter: blur(12px);
+  }
+
+  fun render {
+    <Column::card>
+      <Heading>"Migrating to Multi-Target"</Heading>
+      <Text>"Started as a web-only component."</Text>
+    </Column>
+  }
+}

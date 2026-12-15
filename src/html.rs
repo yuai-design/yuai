@@ -1,0 +1,289 @@
+use crate::ir::{Bundle, StyleProp, StyleValue, TargetDef, TargetPredicate};
+use crate::protocol::RenderedNode;
+use base64::Engine;
+
+const VOID_TAGS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+/// Lower a renderer-agnostic `Bundle`'s structured `StyleDef`s (including `when target` rules)
+/// into a static CSS stylesheet with native `@media` queries for Web hosts.
+pub fn compile_css(bundle: &Bundle) -> String {
+    let mut css = String::new();
+    for comp in &bundle.components {
+        for style in &comp.styles {
+            if !style.props.is_empty() {
+                css.push('.');
+                css.push_str(&style.class_name);
+                css.push_str(" {\n");
+                write_css_props(&style.props, "  ", &mut css);
+                css.push_str("}\n");
+            }
+            for rule in &style.rules {
+                match lower_web_media(&rule.predicate, &bundle.targets) {
+                    WebMedia::Never => {}
+                    WebMedia::Always => {
+                        css.push('.');
+                        css.push_str(&style.class_name);
+                        css.push_str(" {\n");
+                        write_css_props(&rule.props, "  ", &mut css);
+                        css.push_str("}\n");
+                    }
+                    WebMedia::Media(query) => {
+                        css.push_str(&format!("@media {} {{\n", query));
+                        css.push_str(&format!("  .{} {{\n", style.class_name));
+                        write_css_props(&rule.props, "    ", &mut css);
+                        css.push_str("  }\n}\n");
+                    }
+                }
+            }
+        }
+    }
+    css
+}
+
+fn write_css_props(props: &[StyleProp], indent: &str, css: &mut String) {
+    for prop in props {
+        let css_name = map_css_prop_name(&prop.name);
+        match &prop.value {
+            StyleValue::Static(val) => {
+                css.push_str(&format!("{}{}: {};\n", indent, css_name, val));
+            }
+            StyleValue::Dynamic(_) => {
+                css.push_str(&format!(
+                    "{}{}: var(--y-{});\n",
+                    indent,
+                    css_name,
+                    css_var_slug(&prop.name)
+                ));
+            }
+        }
+    }
+}
+
+fn map_css_prop_name(name: &str) -> &str {
+    match name {
+        "corner-radius" => "border-radius",
+        other => other,
+    }
+}
+
+enum WebMedia {
+    Always,
+    Never,
+    Media(String),
+}
+
+fn lower_web_media(pred: &TargetPredicate, named: &[TargetDef]) -> WebMedia {
+    match pred {
+        TargetPredicate::Any => WebMedia::Always,
+        TargetPredicate::Port(p) => {
+            if p.eq_ignore_ascii_case("web") {
+                WebMedia::Always
+            } else {
+                WebMedia::Never
+            }
+        }
+        TargetPredicate::Form(f) => match f.to_lowercase().as_str() {
+            "mobile" => WebMedia::Media("(max-width: 639px)".into()),
+            "tablet" => WebMedia::Media("(min-width: 640px) and (max-width: 1023px)".into()),
+            "desktop" => WebMedia::Media("(min-width: 1024px)".into()),
+            _ => WebMedia::Never,
+        },
+        TargetPredicate::Scheme(s) => {
+            WebMedia::Media(format!("(prefers-color-scheme: {})", s.to_lowercase()))
+        }
+        TargetPredicate::Supports(cap) => match cap.to_lowercase().as_str() {
+            "hover" => WebMedia::Media("(hover: hover)".into()),
+            "touch" => WebMedia::Media("(pointer: coarse)".into()),
+            _ => WebMedia::Never,
+        },
+        TargetPredicate::WidthLt(w) => {
+            WebMedia::Media(format!("(max-width: {}px)", w.saturating_sub(1)))
+        }
+        TargetPredicate::WidthGte(w) => WebMedia::Media(format!("(min-width: {}px)", w)),
+        TargetPredicate::Named(name) => named
+            .iter()
+            .find(|t| t.name == *name)
+            .map(|t| lower_web_media(&t.predicate, named))
+            .unwrap_or(WebMedia::Never),
+        TargetPredicate::Not(_) => WebMedia::Never,
+        TargetPredicate::And(a, b) => match (lower_web_media(a, named), lower_web_media(b, named)) {
+            (WebMedia::Never, _) | (_, WebMedia::Never) => WebMedia::Never,
+            (WebMedia::Always, x) | (x, WebMedia::Always) => x,
+            (WebMedia::Media(ma), WebMedia::Media(mb)) => {
+                WebMedia::Media(format!("{} and {}", ma, mb))
+            }
+        },
+        TargetPredicate::Or(a, b) => match (lower_web_media(a, named), lower_web_media(b, named)) {
+            (WebMedia::Always, _) | (_, WebMedia::Always) => WebMedia::Always,
+            (WebMedia::Never, x) | (x, WebMedia::Never) => x,
+            (WebMedia::Media(ma), WebMedia::Media(mb)) => {
+                if ma == mb {
+                    WebMedia::Media(ma)
+                } else {
+                    WebMedia::Media(format!("{}, {}", ma, mb))
+                }
+            }
+        },
+    }
+}
+
+/// Map portable UI primitives to semantic HTML tags (+ optional default class/style).
+fn map_tag(tag: &str) -> (&str, Option<&'static str>) {
+    match tag {
+        "Box" => ("div", None),
+        "Column" => ("div", Some("display: flex; flex-direction: column")),
+        "Row" => ("div", Some("display: flex; flex-direction: row")),
+        "Heading" => ("h1", None),
+        "Text" => ("p", None),
+        "Button" => ("button", None),
+        "Input" => ("input", None),
+        "Form" => ("form", None),
+        "List" => ("ul", None),
+        "Item" => ("li", None),
+        other => (other, None),
+    }
+}
+
+/// Render a VM's current node tree to HTML with `data-y` anchors for hydration & delta patching.
+pub fn render_nodes_html(nodes: &[RenderedNode]) -> String {
+    let mut out = String::new();
+    for node in nodes {
+        render_node_html(node, &mut out);
+    }
+    out
+}
+
+/// Render a full HTML fragment including lowered `<style>` and optional embedded base64 snapshot.
+pub fn render_ssr_fragment(
+    bundle: &Bundle,
+    nodes: &[RenderedNode],
+    snapshot_bytes: Option<&[u8]>,
+) -> String {
+    let css = compile_css(bundle);
+    let mut out = String::new();
+    if !css.trim().is_empty() {
+        out.push_str("<style data-yuai-css>");
+        out.push_str(&css);
+        out.push_str("</style>\n");
+    }
+    out.push_str("<div data-yuai-root>");
+    out.push_str(&render_nodes_html(nodes));
+    out.push_str("</div>");
+    if let Some(bytes) = snapshot_bytes {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        out.push_str("\n<script type=\"application/yuai-snapshot\">");
+        out.push_str(&b64);
+        out.push_str("</script>");
+    }
+    out
+}
+
+fn render_node_html(node: &RenderedNode, out: &mut String) {
+    match node {
+        RenderedNode::Text { id, text } => {
+            out.push_str(&format!(
+                "<span data-y=\"{}\">{}</span>",
+                id,
+                escape_html(text)
+            ));
+        }
+        RenderedNode::Element {
+            id,
+            tag,
+            style_id,
+            style_props,
+            attrs,
+            events,
+            children,
+        } => {
+            let (html_tag, default_style) = map_tag(tag);
+            out.push('<');
+            out.push_str(html_tag);
+            out.push_str(&format!(" data-y=\"{}\"", id));
+            if !events.is_empty() {
+                out.push_str(&format!(" data-y-on=\"{}\"", events.join(",")));
+            }
+
+            // Combine style_id class with any explicit class attribute
+            let mut class_parts = Vec::new();
+            if let Some(sid) = style_id {
+                class_parts.push(sid.as_str());
+            }
+            if let Some(c) = attrs.get("class") {
+                class_parts.push(c.as_str());
+            }
+            if !class_parts.is_empty() {
+                out.push_str(" class=\"");
+                out.push_str(&escape_attr(&class_parts.join(" ")));
+                out.push('"');
+            }
+
+            // Combine default primitive style + dynamic style_props as CSS custom properties
+            let mut inline_styles = Vec::new();
+            if let Some(ds) = default_style {
+                inline_styles.push(ds.to_string());
+            }
+            for (k, v) in style_props {
+                inline_styles.push(format!("--y-{}: {}", css_var_slug(k), v));
+            }
+            if let Some(s) = attrs.get("style") {
+                inline_styles.push(s.clone());
+            }
+            if !inline_styles.is_empty() {
+                out.push_str(" style=\"");
+                out.push_str(&escape_attr(&inline_styles.join("; ")));
+                out.push('"');
+            }
+
+            for (k, v) in attrs {
+                if k == "class" || k == "style" {
+                    continue;
+                }
+                // Lower Yuai first-class accessibility semantics to standard ARIA attributes
+                let html_attr = match k.as_str() {
+                    "a11y-role" => "role",
+                    "a11y-label" => "aria-label",
+                    "a11y-hint" => "aria-description",
+                    "a11y-live" => "aria-live",
+                    other => other,
+                };
+                out.push(' ');
+                out.push_str(html_attr);
+                out.push_str("=\"");
+                out.push_str(&escape_attr(v));
+                out.push('"');
+            }
+
+            if VOID_TAGS.contains(&html_tag) {
+                out.push_str(" />");
+                return;
+            }
+            out.push('>');
+            for child in children {
+                render_node_html(child, out);
+            }
+            out.push_str("</");
+            out.push_str(html_tag);
+            out.push('>');
+        }
+    }
+}
+
+fn css_var_slug(prop: &str) -> String {
+    prop.chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' { c } else { '-' })
+        .collect()
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn escape_attr(s: &str) -> String {
+    escape_html(s).replace('"', "&quot;")
+}

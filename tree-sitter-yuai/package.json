@@ -1,0 +1,8 @@
+{
+  "name": "tree-sitter-yuai",
+  "version": "0.1.0",
+  "description": "Tree-sitter grammar for the Yuai UI language",
+  "license": "MIT",
+  "keywords": ["tree-sitter", "yuai", "parser", "syntax"],
+  "main": "grammar.js"
+}

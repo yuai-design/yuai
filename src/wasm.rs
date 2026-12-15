@@ -1,0 +1,143 @@
+#[cfg(feature = "compiler")]
+use crate::compiler;
+use crate::html;
+use crate::ir::Bundle;
+use crate::protocol::{InputEvent, JsonInputEvent, Route};
+use crate::signing;
+use crate::vm::Vm;
+use wasm_bindgen::prelude::*;
+
+/// Compile `.yuai` source directly to `.ybc` bundle bytes (enabled with `--features wasm-compiler`).
+#[cfg(feature = "compiler")]
+#[wasm_bindgen]
+pub fn compile_source(source: &str) -> Result<Vec<u8>, JsValue> {
+    let bundle = compiler::compile(source).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    bundle
+        .to_bytes()
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Sign `.ysnap` bytes with HMAC-SHA256 for safe stateless round-trips through untrusted clients.
+#[wasm_bindgen]
+pub fn sign_snapshot(snapshot_bytes: &[u8], secret: &[u8]) -> Vec<u8> {
+    signing::sign_snapshot(snapshot_bytes, secret)
+}
+
+/// Verify an HMAC-SHA256 signed snapshot and return the raw `.ysnap` bytes.
+#[wasm_bindgen]
+pub fn verify_snapshot(signed_bytes: &[u8], secret: &[u8]) -> Result<Vec<u8>, JsValue> {
+    signing::verify_snapshot(signed_bytes, secret)
+        .map(|s| s.to_vec())
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Lower the structured Style IR from a `.ybc` bundle into CSS for web hosts.
+#[wasm_bindgen]
+pub fn bundle_css(bundle_bytes: &[u8]) -> Result<String, JsValue> {
+    let bundle = Bundle::from_bytes(bundle_bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    Ok(html::compile_css(&bundle))
+}
+
+/// Extract the JSON port manifest from a compiled `.ybc` bundle.
+#[wasm_bindgen]
+pub fn bundle_manifest(bundle_bytes: &[u8]) -> Result<String, JsValue> {
+    let bundle = Bundle::from_bytes(bundle_bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    Ok(bundle.manifest_json().to_string())
+}
+
+/// Portable Yuai VM exposed to Node.js and Browsers via wasm-bindgen.
+#[wasm_bindgen]
+pub struct YuaiVm {
+    inner: Vm,
+    initial_output: Option<String>,
+}
+
+#[wasm_bindgen]
+impl YuaiVm {
+    /// Core ABI 1: Initialize a fresh VM from `.ybc` bundle bytes and a JSON route.
+    #[wasm_bindgen(constructor)]
+    pub fn init(bundle_bytes: &[u8], route_json: Option<String>) -> Result<YuaiVm, JsValue> {
+        let bundle =
+            Bundle::from_bytes(bundle_bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let route: Route = match route_json {
+            Some(s) if !s.trim().is_empty() => {
+                serde_json::from_str(&s).map_err(|e| JsValue::from_str(&e.to_string()))?
+            }
+            _ => Route::default(),
+        };
+        let (vm, batch) = Vm::init(bundle, route);
+        Ok(YuaiVm {
+            inner: vm,
+            initial_output: Some(batch.to_json().to_string()),
+        })
+    }
+
+    /// Core ABI 2: Restore a VM from `.ybc` bundle bytes and `.ysnap` snapshot bytes.
+    pub fn restore(bundle_bytes: &[u8], snapshot_bytes: &[u8]) -> Result<YuaiVm, JsValue> {
+        let bundle =
+            Bundle::from_bytes(bundle_bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let vm = Vm::restore(bundle, snapshot_bytes)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(YuaiVm {
+            inner: vm,
+            initial_output: None,
+        })
+    }
+
+    /// Initialize the VM with an explicit target descriptor JSON (optional).
+    pub fn set_target(&mut self, target_json: &str) -> Result<String, JsValue> {
+        let target: crate::protocol::Target =
+            serde_json::from_str(target_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let batch = self.inner.dispatch(InputEvent::TargetChanged { target });
+        Ok(batch.to_json().to_string())
+    }
+
+    /// Take the initial OutputBatch JSON produced by `init`.
+    pub fn take_initial_output(&mut self) -> Option<String> {
+        self.initial_output.take()
+    }
+
+    /// Core ABI 3: Dispatch a JSON InputEvent and return the OutputBatch as JSON.
+    pub fn dispatch(&mut self, input_json: &str) -> Result<String, JsValue> {
+        let json_ev: JsonInputEvent =
+            serde_json::from_str(input_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let ev: InputEvent = json_ev.into();
+        let batch = self.inner.dispatch(ev);
+        Ok(batch.to_json().to_string())
+    }
+
+    /// Core ABI 4: Serialize the full VM state to compact `.ysnap` bytes.
+    pub fn snapshot(&self) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .snapshot()
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Render the current VM tree to an HTML string (with `data-y` anchors).
+    pub fn render_html(&self) -> String {
+        html::render_nodes_html(&self.inner.rendered)
+    }
+
+    /// Render a complete SSR HTML fragment including `<style>` and embedded base64 snapshot.
+    pub fn render_ssr_fragment(&self, include_snapshot: bool) -> Result<String, JsValue> {
+        let snap = if include_snapshot {
+            Some(
+                self.inner
+                    .snapshot()
+                    .map_err(|e| JsValue::from_str(&e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        Ok(html::render_ssr_fragment(
+            &self.inner.bundle,
+            &self.inner.rendered,
+            snap.as_deref(),
+        ))
+    }
+
+    /// Render the current VM tree via the Terminal/ANSI TUI driver.
+    pub fn render_tui(&self, color: bool) -> String {
+        crate::tui::render_tui(&self.inner.bundle, &self.inner.rendered, color)
+    }
+}

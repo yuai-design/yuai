@@ -1,0 +1,773 @@
+use crate::compiler;
+use crate::ir::{Bundle, BundleRequires, TargetDef, TargetPredicate};
+use crate::protocol::Target;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+/// Capability set provided by an output port driver.
+#[derive(Debug, Clone)]
+pub struct PortCapabilities {
+    pub name: String,
+    pub sample_target: Target,
+    pub styles: BTreeSet<String>,
+    pub events: BTreeSet<String>,
+}
+
+impl PortCapabilities {
+    pub fn provides_style(&self, prop: &str) -> bool {
+        self.styles.contains(prop)
+    }
+
+    pub fn provides_event(&self, ev: &str) -> bool {
+        self.events.contains(ev)
+    }
+}
+
+/// Built-in registry of output port capabilities (`web`, `ios`, `macos`, `tui`).
+pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
+    let portable_styles: &[&str] = &[
+        "padding",
+        "gap",
+        "border",
+        "color",
+        "background",
+        "font-weight",
+        "font-size",
+        "text-decoration",
+        "display",
+        "flex-direction",
+        "width",
+        "height",
+    ];
+    let base_events: &[&str] = &["click", "input", "submit"];
+
+    let mut styles: BTreeSet<String> = portable_styles.iter().map(|s| s.to_string()).collect();
+    let mut events: BTreeSet<String> = base_events.iter().map(|s| s.to_string()).collect();
+
+    match name.to_lowercase().as_str() {
+        "web" => {
+            for s in [
+                "margin",
+                "corner-radius",
+                "border-radius",
+                "align-items",
+                "justify-content",
+                "box-shadow",
+                "backdrop-filter",
+                "cursor",
+                "transition",
+                "grid-template-columns",
+                "z-index",
+                "opacity",
+                "outline",
+            ] {
+                styles.insert(s.into());
+            }
+            for e in ["focus", "blur", "key", "hover"] {
+                events.insert(e.into());
+            }
+            Some(PortCapabilities {
+                name: "web".into(),
+                sample_target: Target::web_desktop(),
+                styles,
+                events,
+            })
+        }
+        "ios" => {
+            for s in [
+                "corner-radius",
+                "opacity",
+                "material",
+                "safe-area",
+                "haptic",
+                "tint",
+            ] {
+                styles.insert(s.into());
+            }
+            Some(PortCapabilities {
+                name: "ios".into(),
+                sample_target: Target::ios(),
+                styles,
+                events,
+            })
+        }
+        "macos" => {
+            for s in [
+                "corner-radius",
+                "opacity",
+                "cursor",
+                "window-material",
+                "focus-ring",
+                "control-size",
+                "tint",
+            ] {
+                styles.insert(s.into());
+            }
+            for e in ["focus", "blur", "key", "hover"] {
+                events.insert(e.into());
+            }
+            Some(PortCapabilities {
+                name: "macos".into(),
+                sample_target: Target::macos(),
+                styles,
+                events,
+            })
+        }
+        "tui" => {
+            for s in ["border-style", "title-align", "dim"] {
+                styles.insert(s.into());
+            }
+            events.insert("key".into());
+            Some(PortCapabilities {
+                name: "tui".into(),
+                sample_target: Target::tui(),
+                styles,
+                events,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Check a precompiled `.ybc` bundle's inferred `requires` against a port's `provides` (zero rebuild!).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BundleGap {
+    pub kind: &'static str,
+    pub name: String,
+    pub missing_on: String,
+}
+
+impl fmt::Display for BundleGap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} `{}` is required by bundle but not provided by port `{}`",
+            self.kind, self.name, self.missing_on
+        )
+    }
+}
+
+pub fn check_bundle_against_port(bundle: &Bundle, port_name: &str) -> Result<Vec<BundleGap>, String> {
+    let port = builtin_port(port_name)
+        .ok_or_else(|| format!("unknown port '{}' (available: web, ios, macos, tui)", port_name))?;
+    let mut gaps = Vec::new();
+    for s in &bundle.requires.styles {
+        if !port.provides_style(s) {
+            gaps.push(BundleGap {
+                kind: "style",
+                name: s.clone(),
+                missing_on: port.name.clone(),
+            });
+        }
+    }
+    for e in &bundle.requires.events {
+        if !port.provides_event(e) {
+            gaps.push(BundleGap {
+                kind: "event",
+                name: e.clone(),
+                missing_on: port.name.clone(),
+            });
+        }
+    }
+    Ok(gaps)
+}
+
+/// Pinpoint source-level compatibility diagnostic.
+#[derive(Debug, Clone)]
+pub struct Diagnostic {
+    pub code: &'static str,
+    pub prop_name: String,
+    pub line: usize,
+    pub col: usize,
+    pub line_text: String,
+    pub missing_on: Vec<String>,
+    pub supported_on: Vec<String>,
+}
+
+impl Diagnostic {
+    pub fn format_pretty(&self, path: &str) -> String {
+        let missing = self.missing_on.join(", ");
+        let supported = if self.supported_on.is_empty() {
+            "none of the active targets".to_string()
+        } else {
+            self.supported_on.join(", ")
+        };
+        let gutter = format!("{}", self.line);
+        let pad = " ".repeat(gutter.len());
+        let caret_pad = " ".repeat(self.col.saturating_sub(1));
+        let carets = "^".repeat(self.line_text.trim().len().max(1));
+        let mut out = format!(
+            "error[{}]: style property `{}` is not provided by: {}\n",
+            self.code, self.prop_name, missing
+        );
+        out.push_str(&format!("{}--> {}:{}:{}\n", pad, path, self.line, self.col));
+        out.push_str(&format!("{} |\n", pad));
+        out.push_str(&format!("{} | {}\n", gutter, self.line_text));
+        out.push_str(&format!(
+            "{} | {}{} provided by: {}\n",
+            pad, caret_pad, carets, supported
+        ));
+        if !self.supported_on.is_empty() {
+            out.push_str(&format!(
+                "{} = help: run `yuai fix {} --targets ...` to automatically scope incompatible rules\n",
+                pad, path
+            ));
+        }
+        out
+    }
+}
+
+/// Check a `.yuai` source file against a list of target port names.
+pub fn check_source(source: &str, target_names: &[String]) -> Result<Vec<Diagnostic>, String> {
+    let ports = resolve_ports(target_names)?;
+    let bundle = compiler::compile(source).map_err(|e| e.to_string())?;
+    let scanned = scan_style_blocks(source);
+    let lines: Vec<&str> = source.lines().collect();
+    let mut diagnostics = Vec::new();
+
+    for block in &scanned {
+        // Check unconditional top-level props against ALL active targets
+        for prop in &block.top_props {
+            let mut missing = Vec::new();
+            let mut supported = Vec::new();
+            for p in &ports {
+                if p.provides_style(&prop.name) {
+                    supported.push(p.name.clone());
+                } else {
+                    missing.push(p.name.clone());
+                }
+            }
+            if !missing.is_empty() {
+                diagnostics.push(Diagnostic {
+                    code: "E0102",
+                    prop_name: prop.name.clone(),
+                    line: prop.line,
+                    col: prop.col,
+                    line_text: lines.get(prop.line.saturating_sub(1)).copied().unwrap_or("").to_string(),
+                    missing_on: missing,
+                    supported_on: supported,
+                });
+            }
+        }
+
+        // Check props inside `when target { pred => { ... } }` against the NARROWED target set!
+        for arm in &block.when_arms {
+            if let Ok(pred) = parse_predicate_snippet(&arm.pred_src) {
+                let narrowed: Vec<&PortCapabilities> = ports
+                    .iter()
+                    .filter(|p| target_matches_port_pred(&p.sample_target, &pred, &bundle.targets))
+                    .collect();
+                if narrowed.is_empty() {
+                    continue;
+                }
+                for prop in &arm.props {
+                    let mut missing = Vec::new();
+                    let mut supported = Vec::new();
+                    for p in &narrowed {
+                        if p.provides_style(&prop.name) {
+                            supported.push(p.name.clone());
+                        } else {
+                            missing.push(p.name.clone());
+                        }
+                    }
+                    if !missing.is_empty() {
+                        diagnostics.push(Diagnostic {
+                            code: "E0103",
+                            prop_name: prop.name.clone(),
+                            line: prop.line,
+                            col: prop.col,
+                            line_text: lines.get(prop.line.saturating_sub(1)).copied().unwrap_or("").to_string(),
+                            missing_on: missing,
+                            supported_on: supported,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(diagnostics)
+}
+
+#[derive(Debug, Clone)]
+pub struct FixResult {
+    pub rewritten: String,
+    pub moved_props: usize,
+    pub unfixable: Vec<Diagnostic>,
+}
+
+/// Automatically rewrite incompatible top-level style rules into `when target { port(...) => { ... } }` blocks!
+pub fn fix_source(source: &str, target_names: &[String]) -> Result<FixResult, String> {
+    let ports = resolve_ports(target_names)?;
+    // Ensure valid syntax first
+    let _ = compiler::compile(source).map_err(|e| e.to_string())?;
+    let scanned = scan_style_blocks(source);
+    let lines: Vec<&str> = source.lines().collect();
+
+    let mut unfixable = Vec::new();
+    let mut moved_props = 0usize;
+
+    // Collect text edits as (start_byte, end_byte, replacement)
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+
+    for block in &scanned {
+        // Group incompatible-but-fixable props by their exact supporting port subset
+        let mut groups: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
+
+        for prop in &block.top_props {
+            let mut missing = Vec::new();
+            let mut supported = Vec::new();
+            for p in &ports {
+                if p.provides_style(&prop.name) {
+                    supported.push(p.name.clone());
+                } else {
+                    missing.push(p.name.clone());
+                }
+            }
+            if missing.is_empty() {
+                continue;
+            }
+            if supported.is_empty() {
+                unfixable.push(Diagnostic {
+                    code: "E0102",
+                    prop_name: prop.name.clone(),
+                    line: prop.line,
+                    col: prop.col,
+                    line_text: lines.get(prop.line.saturating_sub(1)).copied().unwrap_or("").to_string(),
+                    missing_on: missing,
+                    supported_on: supported,
+                });
+                continue;
+            }
+
+            // Delete the original line from top-level style body
+            edits.push((prop.line_start, prop.line_end, String::new()));
+            let raw_decl = source[prop.decl_start..prop.decl_end].trim().to_string();
+            let decl_with_semi = if raw_decl.ends_with(';') {
+                raw_decl
+            } else {
+                format!("{};", raw_decl)
+            };
+            groups.entry(supported).or_default().push(decl_with_semi);
+            moved_props += 1;
+        }
+
+        if !groups.is_empty() {
+            let indent = &block.inner_indent;
+            let mut snippet = String::new();
+            snippet.push_str(&format!("\n{}when target {{\n", indent));
+            for (ports_list, decls) in &groups {
+                let pred = ports_list
+                    .iter()
+                    .map(|p| format!("port({})", p))
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                if decls.len() == 1 {
+                    snippet.push_str(&format!("{}  {} => {{ {} }}\n", indent, pred, decls[0]));
+                } else {
+                    snippet.push_str(&format!("{}  {} => {{\n", indent, pred));
+                    for d in decls {
+                        snippet.push_str(&format!("{}    {}\n", indent, d));
+                    }
+                    snippet.push_str(&format!("{}  }}\n", indent));
+                }
+            }
+            snippet.push_str(&format!("{}}}\n", indent));
+
+            // Insert right before the closing brace line of the style block
+            let insert_pos = block.close_brace_line_start;
+            edits.push((insert_pos, insert_pos, snippet));
+        }
+    }
+
+    // Apply edits from back to front so byte offsets remain valid
+    edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut rewritten = source.to_string();
+    for (start, end, repl) in edits {
+        rewritten.replace_range(start..end, &repl);
+    }
+
+    Ok(FixResult {
+        rewritten,
+        moved_props,
+        unfixable,
+    })
+}
+
+fn resolve_ports(names: &[String]) -> Result<Vec<PortCapabilities>, String> {
+    let mut out = Vec::new();
+    for n in names {
+        let p = builtin_port(n)
+            .ok_or_else(|| format!("unknown target port '{}' (available: web, ios, macos, tui)", n))?;
+        out.push(p);
+    }
+    Ok(out)
+}
+
+fn target_matches_port_pred(target: &Target, pred: &TargetPredicate, named: &[TargetDef]) -> bool {
+    match pred {
+        TargetPredicate::Port(p) => target.port.eq_ignore_ascii_case(p),
+        TargetPredicate::Named(name) => named
+            .iter()
+            .find(|t| t.name == *name)
+            .map(|t| target_matches_port_pred(target, &t.predicate, named))
+            .unwrap_or(true),
+        TargetPredicate::And(a, b) => {
+            target_matches_port_pred(target, a, named) && target_matches_port_pred(target, b, named)
+        }
+        TargetPredicate::Or(a, b) => {
+            target_matches_port_pred(target, a, named) || target_matches_port_pred(target, b, named)
+        }
+        // Width/form/scheme predicates could match on any port, so keep the port in the narrowed set
+        _ => true,
+    }
+}
+
+fn parse_predicate_snippet(pred_src: &str) -> Result<TargetPredicate, String> {
+    let wrapper = format!("target _tmp = {}", pred_src.trim());
+    let bundle = compiler::compile(&wrapper).map_err(|e| e.to_string())?;
+    bundle
+        .targets
+        .into_iter()
+        .next()
+        .map(|t| t.predicate)
+        .ok_or_else(|| "empty predicate".into())
+}
+
+/// Compute inferred `BundleRequires` from a compiled `Bundle`.
+pub fn compute_requires(bundle: &Bundle) -> BundleRequires {
+    let mut req = BundleRequires::default();
+    for comp in &bundle.components {
+        for s in &comp.styles {
+            for p in &s.props {
+                req.styles.insert(p.name.clone());
+            }
+        }
+        collect_ui_requires(&comp.render, &mut req);
+    }
+    req
+}
+
+fn collect_ui_requires(nodes: &[crate::ir::UiNode], req: &mut BundleRequires) {
+    use crate::ir::UiNode;
+    for n in nodes {
+        match n {
+            UiNode::Element {
+                tag,
+                events,
+                children,
+                ..
+            } => {
+                req.tags.insert(tag.clone());
+                for ev in events {
+                    req.events.insert(ev.event.clone());
+                }
+                collect_ui_requires(children, req);
+            }
+            UiNode::When {
+                pending,
+                failed,
+                ready,
+                ..
+            } => {
+                collect_ui_requires(pending, req);
+                collect_ui_requires(failed, req);
+                collect_ui_requires(ready, req);
+            }
+            UiNode::WhenTarget { arms } => {
+                for (_, body) in arms {
+                    collect_ui_requires(body, req);
+                }
+            }
+            UiNode::For { body, .. } => collect_ui_requires(body, req),
+            UiNode::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                collect_ui_requires(then_branch, req);
+                collect_ui_requires(else_branch, req);
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---- Lightweight Span-Preserving Style Scanner for `check` and `fix` ----
+
+struct ScannedStyleBlock {
+    inner_indent: String,
+    close_brace_line_start: usize,
+    top_props: Vec<ScannedProp>,
+    when_arms: Vec<ScannedWhenArm>,
+}
+
+struct ScannedWhenArm {
+    pred_src: String,
+    props: Vec<ScannedProp>,
+}
+
+struct ScannedProp {
+    name: String,
+    line: usize,
+    col: usize,
+    decl_start: usize,
+    decl_end: usize,
+    line_start: usize,
+    line_end: usize,
+}
+
+fn scan_style_blocks(src: &str) -> Vec<ScannedStyleBlock> {
+    let mut blocks = Vec::new();
+    let bytes = src.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Look for `style <ident>` at word boundary
+        if src[i..].starts_with("style")
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+            && i + 5 < bytes.len()
+            && bytes[i + 5].is_ascii_whitespace()
+        {
+            let mut j = i + 5;
+            skip_ws_idx(src, &mut j);
+            // style name
+            while j < bytes.len() && is_ident_char(bytes[j]) {
+                j += 1;
+            }
+            skip_ws_idx(src, &mut j);
+            // optional params (...)
+            if j < bytes.len() && bytes[j] == b'(' {
+                let mut depth = 1;
+                j += 1;
+                while j < bytes.len() && depth > 0 {
+                    if bytes[j] == b'(' {
+                        depth += 1;
+                    } else if bytes[j] == b')' {
+                        depth -= 1;
+                    }
+                    j += 1;
+                }
+                skip_ws_idx(src, &mut j);
+            }
+            if j < bytes.len() && bytes[j] == b'{' {
+                let body_start = j + 1;
+                if let Some(body_end) = find_matching_brace(src, j) {
+                    let block = parse_scanned_style_body(src, body_start, body_end);
+                    blocks.push(block);
+                    i = body_end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    blocks
+}
+
+fn parse_scanned_style_body(src: &str, body_start: usize, body_end: usize) -> ScannedStyleBlock {
+    let mut top_props = Vec::new();
+    let mut when_arms = Vec::new();
+    let mut i = body_start;
+    let mut inner_indent = "    ".to_string();
+    let mut found_indent = false;
+
+    while i < body_end {
+        skip_ws_and_comments(src, &mut i, body_end);
+        if i >= body_end {
+            break;
+        }
+        if !found_indent {
+            let ls = line_start_of(src, i);
+            inner_indent = src[ls..i].to_string();
+            found_indent = true;
+        }
+
+        if src[i..body_end].starts_with("when")
+            && i + 4 < body_end
+            && src.as_bytes()[i + 4].is_ascii_whitespace()
+        {
+            i += 4;
+            skip_ws_and_comments(src, &mut i, body_end);
+            // skip "target"
+            while i < body_end && is_ident_char(src.as_bytes()[i]) {
+                i += 1;
+            }
+            skip_ws_and_comments(src, &mut i, body_end);
+            if i < body_end && src.as_bytes()[i] == b'{' {
+                if let Some(when_end) = find_matching_brace(src, i) {
+                    let mut k = i + 1;
+                    while k < when_end {
+                        skip_ws_and_comments(src, &mut k, when_end);
+                        if k >= when_end {
+                            break;
+                        }
+                        let pred_start = k;
+                        while k + 1 < when_end && &src[k..k + 2] != "=>" {
+                            k += 1;
+                        }
+                        let pred_src = src[pred_start..k].trim().to_string();
+                        if k + 2 <= when_end {
+                            k += 2;
+                        }
+                        skip_ws_and_comments(src, &mut k, when_end);
+                        if k < when_end && src.as_bytes()[k] == b'{' {
+                            if let Some(arm_end) = find_matching_brace(src, k) {
+                                let props = scan_props_in_range(src, k + 1, arm_end);
+                                when_arms.push(ScannedWhenArm { pred_src, props });
+                                k = arm_end + 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    i = when_end + 1;
+                    continue;
+                }
+            }
+        }
+
+        if let Some((prop, next_i)) = scan_one_prop(src, i, body_end) {
+            top_props.push(prop);
+            i = next_i;
+        } else {
+            break;
+        }
+    }
+
+    let close_brace_line_start = line_start_of(src, body_end);
+    ScannedStyleBlock {
+        inner_indent,
+        close_brace_line_start,
+        top_props,
+        when_arms,
+    }
+}
+
+fn scan_props_in_range(src: &str, start: usize, end: usize) -> Vec<ScannedProp> {
+    let mut props = Vec::new();
+    let mut i = start;
+    while i < end {
+        skip_ws_and_comments(src, &mut i, end);
+        if i >= end {
+            break;
+        }
+        if let Some((prop, next_i)) = scan_one_prop(src, i, end) {
+            props.push(prop);
+            i = next_i;
+        } else {
+            break;
+        }
+    }
+    props
+}
+
+fn scan_one_prop(src: &str, start: usize, limit: usize) -> Option<(ScannedProp, usize)> {
+    let bytes = src.as_bytes();
+    let mut i = start;
+    let name_start = i;
+    while i < limit && bytes[i] != b':' && bytes[i] != b'}' {
+        i += 1;
+    }
+    if i >= limit || bytes[i] != b':' {
+        return None;
+    }
+    let name = src[name_start..i].trim().to_string();
+    i += 1; // skip ':'
+
+    let mut brace_depth = 0usize;
+    while i < limit {
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+        } else if bytes[i] == b'}' {
+            if brace_depth == 0 {
+                break;
+            }
+            brace_depth -= 1;
+        } else if bytes[i] == b';' && brace_depth == 0 {
+            i += 1;
+            break;
+        }
+        i += 1;
+    }
+    let decl_end = i;
+    let (line, col) = line_col_of(src, name_start);
+    let line_start = line_start_of(src, name_start);
+    let mut line_end = decl_end;
+    while line_end < bytes.len() && bytes[line_end] != b'\n' {
+        line_end += 1;
+    }
+    if line_end < bytes.len() && bytes[line_end] == b'\n' {
+        line_end += 1;
+    }
+
+    Some((
+        ScannedProp {
+            name,
+            line,
+            col,
+            decl_start: name_start,
+            decl_end,
+            line_start,
+            line_end,
+        },
+        decl_end,
+    ))
+}
+
+fn find_matching_brace(src: &str, open_idx: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            depth += 1;
+        } else if bytes[i] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn skip_ws_idx(src: &str, i: &mut usize) {
+    let bytes = src.as_bytes();
+    while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+}
+
+fn skip_ws_and_comments(src: &str, i: &mut usize, limit: usize) {
+    let bytes = src.as_bytes();
+    loop {
+        while *i < limit && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+        if *i + 1 < limit && bytes[*i] == b'/' && bytes[*i + 1] == b'/' {
+            while *i < limit && bytes[*i] != b'\n' {
+                *i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn line_start_of(src: &str, pos: usize) -> usize {
+    src[..pos].rfind('\n').map(|idx| idx + 1).unwrap_or(0)
+}
+
+fn line_col_of(src: &str, pos: usize) -> (usize, usize) {
+    let prefix = &src[..pos];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = pos - line_start_of(src, pos) + 1;
+    (line, col)
+}

@@ -1,0 +1,307 @@
+use crate::{compiler, ports};
+use serde_json::{json, Value as JsonValue};
+use std::collections::HashMap;
+use std::io::{self, BufRead, Write};
+
+/// Minimal, zero-dependency JSON-RPC 2.0 Language Server (`yuai lsp`).
+/// Provides real-time parse/typecheck/port-compatibility diagnostics, hover info,
+/// and one-click `when target` quick-fixes powered by `ports::fix_source`.
+pub fn run_stdio(default_targets: Vec<String>) -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = io::BufReader::new(stdin.lock());
+    let mut writer = io::BufWriter::new(stdout.lock());
+    let mut docs: HashMap<String, String> = HashMap::new();
+
+    while let Some(msg) = read_lsp_message(&mut reader)? {
+        let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let id = msg.get("id").cloned();
+
+        match method {
+            "initialize" => {
+                if let Some(id) = id {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "capabilities": {
+                                "textDocumentSync": 1,
+                                "hoverProvider": true,
+                                "codeActionProvider": true
+                            },
+                            "serverInfo": {
+                                "name": "yuai-lsp",
+                                "version": env!("CARGO_PKG_VERSION")
+                            }
+                        }
+                    });
+                    write_lsp_message(&mut writer, &resp)?;
+                }
+            }
+            "shutdown" => {
+                if let Some(id) = id {
+                    write_lsp_message(
+                        &mut writer,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": null }),
+                    )?;
+                }
+            }
+            "exit" => break,
+            "textDocument/didOpen" => {
+                if let Some(td) = msg.pointer("/params/textDocument") {
+                    if let (Some(uri), Some(text)) = (
+                        td.get("uri").and_then(|u| u.as_str()),
+                        td.get("text").and_then(|t| t.as_str()),
+                    ) {
+                        docs.insert(uri.to_string(), text.to_string());
+                        publish_diagnostics(&mut writer, uri, text, &default_targets)?;
+                    }
+                }
+            }
+            "textDocument/didChange" => {
+                let uri = msg
+                    .pointer("/params/textDocument/uri")
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("");
+                if let Some(text) = msg
+                    .pointer("/params/contentChanges/0/text")
+                    .and_then(|t| t.as_str())
+                {
+                    docs.insert(uri.to_string(), text.to_string());
+                    publish_diagnostics(&mut writer, uri, text, &default_targets)?;
+                }
+            }
+            "textDocument/codeAction" => {
+                if let Some(id) = id {
+                    let uri = msg
+                        .pointer("/params/textDocument/uri")
+                        .and_then(|u| u.as_str())
+                        .unwrap_or("");
+                    let mut actions = Vec::new();
+                    if let Some(text) = docs.get(uri) {
+                        if let Ok(fixed) = ports::fix_source(text, &default_targets) {
+                            if fixed.moved_props > 0 {
+                                let line_count = text.lines().count() + 1;
+                                actions.push(json!({
+                                    "title": format!(
+                                        "Yuai: Scope {} incompatible style rule(s) into `when target`",
+                                        fixed.moved_props
+                                    ),
+                                    "kind": "quickfix",
+                                    "edit": {
+                                        "changes": {
+                                            uri: [{
+                                                "range": {
+                                                    "start": { "line": 0, "character": 0 },
+                                                    "end": { "line": line_count, "character": 0 }
+                                                },
+                                                "newText": fixed.rewritten
+                                            }]
+                                        }
+                                    }
+                                }));
+                            }
+                        }
+                    }
+                    write_lsp_message(
+                        &mut writer,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": actions }),
+                    )?;
+                }
+            }
+            "textDocument/hover" => {
+                if let Some(id) = id {
+                    let uri = msg
+                        .pointer("/params/textDocument/uri")
+                        .and_then(|u| u.as_str())
+                        .unwrap_or("");
+                    let line = msg
+                        .pointer("/params/position/line")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+                    let ch = msg
+                        .pointer("/params/position/character")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+
+                    let hover = docs
+                        .get(uri)
+                        .and_then(|text| hover_for_position(text, line, ch));
+                    write_lsp_message(
+                        &mut writer,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": hover }),
+                    )?;
+                }
+            }
+            _ => {
+                if let Some(id) = id {
+                    write_lsp_message(
+                        &mut writer,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": null }),
+                    )?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn publish_diagnostics<W: Write>(
+    writer: &mut W,
+    uri: &str,
+    text: &str,
+    targets: &[String],
+) -> io::Result<()> {
+    let mut diags = Vec::new();
+    match compiler::compile(text) {
+        Err(err) => {
+            let line = err.line.saturating_sub(1);
+            let col = err.col.saturating_sub(1);
+            diags.push(json!({
+                "range": {
+                    "start": { "line": line, "character": col },
+                    "end": { "line": line, "character": col + 1 }
+                },
+                "severity": 1,
+                "source": "yuai",
+                "message": err.message
+            }));
+        }
+        Ok(_) => {
+            if let Ok(port_diags) = ports::check_source(text, targets) {
+                for d in port_diags {
+                    let line = d.line.saturating_sub(1);
+                    let col = d.col.saturating_sub(1);
+                    diags.push(json!({
+                        "range": {
+                            "start": { "line": line, "character": col },
+                            "end": { "line": line, "character": col + d.line_text.trim().len().max(1) }
+                        },
+                        "severity": 1,
+                        "code": d.code,
+                        "source": "yuai-ports",
+                        "message": format!(
+                            "style property `{}` is not provided by: {} (provided by: {})",
+                            d.prop_name,
+                            d.missing_on.join(", "),
+                            d.supported_on.join(", ")
+                        )
+                    }));
+                }
+            }
+        }
+    }
+
+    write_lsp_message(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": uri,
+                "diagnostics": diags
+            }
+        }),
+    )
+}
+
+fn hover_for_position(text: &str, line: usize, ch: usize) -> Option<JsonValue> {
+    let line_str = text.lines().nth(line)?;
+    let word = extract_word_at(line_str, ch)?;
+    let bundle = compiler::compile(text).ok()?;
+
+    if let Some(s) = bundle.schemas.iter().find(|s| s.name == word) {
+        let fields = s
+            .fields
+            .iter()
+            .map(|f| format!("  {}: {}", f.name, f.ty))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Some(json!({
+            "contents": { "kind": "markdown", "value": format!("```yuai\nschema {} {{\n{}\n}}\n```", s.name, fields) }
+        }));
+    }
+    if let Some(src) = bundle.sources.iter().find(|s| s.name == word) {
+        return Some(json!({
+            "contents": {
+                "kind": "markdown",
+                "value": format!(
+                    "**source `{}`**: {} queries, {} streams, {} commands",
+                    src.name,
+                    src.queries.len(),
+                    src.streams.len(),
+                    src.commands.len()
+                )
+            }
+        }));
+    }
+    if let Some(comp) = bundle.components.iter().find(|c| c.name == word) {
+        return Some(json!({
+            "contents": {
+                "kind": "markdown",
+                "value": format!(
+                    "**component `{}`**: {} properties, {} states, {} styles",
+                    comp.name,
+                    comp.properties.len(),
+                    comp.states.len(),
+                    comp.styles.len()
+                )
+            }
+        }));
+    }
+    None
+}
+
+fn extract_word_at(line: &str, ch: usize) -> Option<String> {
+    let bytes = line.as_bytes();
+    if ch >= bytes.len() {
+        return None;
+    }
+    let is_w = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    if !is_w(bytes[ch]) {
+        return None;
+    }
+    let mut start = ch;
+    while start > 0 && is_w(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = ch;
+    while end < bytes.len() && is_w(bytes[end]) {
+        end += 1;
+    }
+    Some(line[start..end].to_string())
+}
+
+fn read_lsp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<JsonValue>> {
+    let mut content_length: Option<usize> = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+            content_length = rest.trim().parse::<usize>().ok();
+        }
+    }
+    let len = match content_length {
+        Some(l) => l,
+        None => return Ok(None),
+    };
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    let val: JsonValue = serde_json::from_slice(&buf).unwrap_or(JsonValue::Null);
+    Ok(Some(val))
+}
+
+fn write_lsp_message<W: Write>(writer: &mut W, msg: &JsonValue) -> io::Result<()> {
+    let body = msg.to_string();
+    write!(writer, "Content-Length: {}\r\n\r\n{}", body.len(), body)?;
+    writer.flush()
+}

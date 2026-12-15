@@ -1,0 +1,41 @@
+[package]
+name = "yuai"
+version = "0.1.0"
+edition = "2021"
+description = "A server-first, isomorphic UI language with a portable Wasm bytecode VM and explicit data ports"
+license = "MIT"
+
+[lib]
+name = "yuai"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "yuai"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli", "compiler"]
+compiler = []
+cli = ["dep:clap", "compiler"]
+wasm = ["dep:wasm-bindgen"]
+wasm-compiler = ["wasm", "compiler"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", features = ["alloc"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive"], optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]
+

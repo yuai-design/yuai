@@ -1,0 +1,40 @@
+schema Todo {
+  id: ID
+  title: String
+  done: Bool
+}
+
+source Todos {
+  query list(filter: String = "") : List(Todo)
+  command toggle(id: ID) : Result(Todo, String)
+}
+
+component TodoList {
+  state filter : String = ""
+
+  style item(done: Bool) {
+    display: flex;
+    gap: 0.5rem;
+    cursor: pointer;
+    text-decoration: #{done ? "line-through" : "none"};
+  }
+
+  fun render {
+    <section>
+      <h1>"Yuai Todos"</h1>
+      <input value={filter} onInput={v => filter = v} placeholder="Filter todos..." />
+      {when Todos.list(filter: filter) {
+        Pending => <p>"Loading todos..."</p>
+        Failed(err) => <p>"Error: #{err}"</p>
+        Ready(todos) =>
+          <ul>
+            {for todo of todos key todo.id {
+              <li::item(todo.done) onClick={Todos.toggle(id: todo.id)}>
+                {todo.title}
+              </li>
+            }}
+          </ul>
+      }}
+    </section>
+  }
+}

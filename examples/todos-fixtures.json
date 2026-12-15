@@ -1,0 +1,7 @@
+{
+  "Todos.list": [
+    { "id": 1, "title": "Lift Style into structured IR", "done": true },
+    { "id": 2, "title": "Render HTML + CSS from .ybc", "done": true },
+    { "id": 3, "title": "Render TUI from the exact same .ybc", "done": false }
+  ]
+}
