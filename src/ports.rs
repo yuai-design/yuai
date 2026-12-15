@@ -19,6 +19,13 @@ pub struct PortCapabilities {
 impl PortCapabilities {
     pub fn provides_style(&self, prop: &str) -> bool {
         self.styles.contains(prop)
+            || (prop.starts_with("--")
+                && (self.name.eq_ignore_ascii_case("web")
+                    || self
+                        .sample_target
+                        .capabilities
+                        .iter()
+                        .any(|c| c == "css_custom_properties")))
     }
 
     pub fn provides_event(&self, ev: &str) -> bool {
@@ -245,23 +252,35 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
     match name.to_lowercase().as_str() {
         "web" => {
             for s in [
-                "margin",
-                "corner-radius",
-                "border-radius",
-                "align-items",
-                "justify-content",
-                "box-shadow",
-                "backdrop-filter",
-                "cursor",
-                "transition",
-                "grid-template-columns",
-                "z-index",
-                "opacity",
-                "outline",
+                "padding-top", "padding-right", "padding-bottom", "padding-left",
+                "padding-inline", "padding-block",
+                "margin", "margin-top", "margin-right", "margin-bottom", "margin-left",
+                "margin-inline", "margin-block",
+                "box-sizing", "aspect-ratio", "object-fit", "object-position",
+                "position", "top", "right", "bottom", "left", "inset", "visibility",
+                "flex", "flex-wrap", "order", "align-self", "align-content",
+                "justify-items", "justify-self", "place-items", "place-content", "row-gap", "column-gap",
+                "grid", "grid-template-columns", "grid-template-rows", "grid-template-areas",
+                "grid-column", "grid-row", "grid-area",
+                "border-width", "border-style", "border-color",
+                "border-top", "border-right", "border-bottom", "border-left",
+                "corner-radius", "border-radius",
+                "border-top-left-radius", "border-top-right-radius",
+                "border-bottom-right-radius", "border-bottom-left-radius",
+                "outline", "outline-width", "outline-style", "outline-color", "outline-offset",
+                "overflow-x", "overflow-y", "scroll-behavior", "scrollbar-width", "scrollbar-color",
+                "font-style", "font-variant", "font-variant-numeric", "letter-spacing",
+                "text-transform", "text-shadow", "word-break", "overflow-wrap", "line-clamp",
+                "background-color", "background-image", "background-size", "background-position", "background-repeat",
+                "color-scheme", "accent-color", "caret-color",
+                "opacity", "box-shadow", "filter", "backdrop-filter", "mix-blend-mode", "clip-path",
+                "transform", "transform-origin", "scale", "rotate", "translate",
+                "transition", "animation", "z-index",
+                "cursor", "pointer-events", "user-select", "touch-action", "appearance",
             ] {
                 styles.insert(s.into());
             }
-            for e in ["focus", "blur", "key", "hover"] {
+            for e in ["focus", "blur", "key", "keydown", "hover"] {
                 events.insert(e.into());
             }
             Some(PortCapabilities {
@@ -276,14 +295,29 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
         }
         "ios" => {
             for s in [
-                "corner-radius",
-                "opacity",
-                "material",
-                "safe-area",
-                "haptic",
-                "tint",
+                "padding-top", "padding-right", "padding-bottom", "padding-left",
+                "padding-horizontal", "padding-vertical",
+                "margin", "margin-top", "margin-right", "margin-bottom", "margin-left",
+                "row-gap", "column-gap",
+                "border-color", "border-width", "border-style",
+                "border-top", "border-right", "border-bottom", "border-left",
+                "corner-radius", "border-radius", "corner-style", "clip-shape",
+                "background-color", "tint", "accent-color", "material", "color-scheme", "blend-mode",
+                "font-style", "font-design", "font-variant-numeric", "text-style",
+                "line-spacing", "letter-spacing", "kerning", "text-transform",
+                "line-limit", "truncation-mode", "text-selection",
+                "flex", "flex-wrap", "align-self", "grid-template-columns",
+                "overflow-x", "overflow-y", "visibility", "aspect-ratio", "object-fit",
+                "opacity", "blur", "shadow", "z-index", "offset", "offset-x", "offset-y",
+                "scale", "rotation", "transform", "animation", "transition",
+                "pointer-events", "control-size", "button-style", "list-style",
+                "safe-area", "ignores-safe-area", "haptic", "keyboard-type",
+                "autocapitalization", "status-bar-hidden", "hover-effect", "presentation-detents",
             ] {
                 styles.insert(s.into());
+            }
+            for e in ["focus", "blur"] {
+                events.insert(e.into());
             }
             Some(PortCapabilities {
                 name: "ios".into(),
@@ -297,17 +331,27 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
         }
         "macos" => {
             for s in [
-                "corner-radius",
-                "opacity",
-                "cursor",
-                "window-material",
-                "focus-ring",
-                "control-size",
-                "tint",
+                "padding-top", "padding-right", "padding-bottom", "padding-left",
+                "padding-horizontal", "padding-vertical",
+                "margin", "margin-top", "margin-right", "margin-bottom", "margin-left",
+                "row-gap", "column-gap",
+                "border-color", "border-width", "border-style",
+                "border-top", "border-right", "border-bottom", "border-left",
+                "corner-radius", "border-radius", "corner-style", "clip-shape",
+                "background-color", "tint", "accent-color", "material", "window-material", "color-scheme", "blend-mode",
+                "font-style", "font-design", "font-variant-numeric", "text-style",
+                "line-spacing", "letter-spacing", "kerning", "text-transform",
+                "line-limit", "truncation-mode", "text-selection",
+                "flex", "flex-wrap", "align-self", "grid-template-columns",
+                "overflow-x", "overflow-y", "visibility", "aspect-ratio", "object-fit",
+                "opacity", "blur", "shadow", "z-index", "offset", "offset-x", "offset-y",
+                "scale", "rotation", "transform", "animation", "transition",
+                "pointer-events", "control-size", "button-style", "list-style",
+                "safe-area", "ignores-safe-area", "cursor", "focus-ring", "help-tooltip",
             ] {
                 styles.insert(s.into());
             }
-            for e in ["focus", "blur", "key", "hover"] {
+            for e in ["focus", "blur", "key", "keydown", "hover"] {
                 events.insert(e.into());
             }
             Some(PortCapabilities {
@@ -321,10 +365,19 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
             })
         }
         "tui" => {
-            for s in ["border-style", "title-align", "dim"] {
+            for s in [
+                "font-style", "dim", "blink", "reversed", "hidden",
+                "border-style", "border-color",
+                "border-top", "border-right", "border-bottom", "border-left",
+                "title-align", "title-position",
+                "padding-top", "padding-right", "padding-bottom", "padding-left",
+                "margin",
+            ] {
                 styles.insert(s.into());
             }
-            events.insert("key".into());
+            for e in ["focus", "blur", "key", "keydown"] {
+                events.insert(e.into());
+            }
             let mut normalizes = BTreeMap::new();
             normalizes.insert("Form".into(), "Column".into());
             normalizes.insert("Layer".into(), "Box".into());
