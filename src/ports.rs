@@ -111,6 +111,99 @@ pub fn port_def_from_json(json: &str) -> Result<PortDef, String> {
     serde_json::from_str(json).map_err(|e| format!("invalid port manifest JSON: {}", e))
 }
 
+/// Load external `.port.json` manifests (e.g. shipped by `yuai-target-garnet` or `yuai-target-web`).
+pub fn load_port_manifests(paths: &[std::path::PathBuf]) -> Result<Vec<PortDef>, String> {
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let raw = std::fs::read_to_string(p)
+            .map_err(|e| format!("failed to read port manifest '{}': {}", p.display(), e))?;
+        out.push(port_def_from_json(&raw)?);
+    }
+    Ok(out)
+}
+
+/// Minimal project config loaded from `yuai.toml` (zero external TOML dependency).
+#[derive(Debug, Clone, Default)]
+pub struct ProjectConfig {
+    pub targets: Vec<String>,
+    pub ports: Vec<PortDef>,
+}
+
+/// Walk up from `start_path` looking for `yuai.toml` and load its `targets = [...]` and `ports = [...]` manifests.
+pub fn discover_project_config(start_path: &std::path::Path) -> ProjectConfig {
+    let mut dir = if start_path.is_dir() {
+        Some(start_path)
+    } else {
+        start_path.parent()
+    };
+    while let Some(d) = dir {
+        let cfg_path = d.join("yuai.toml");
+        if cfg_path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+                let targets = parse_toml_string_array(&raw, "targets");
+                let port_paths: Vec<std::path::PathBuf> = parse_toml_string_array(&raw, "ports")
+                    .into_iter()
+                    .map(|rel| d.join(rel))
+                    .collect();
+                let ports = load_port_manifests(&port_paths).unwrap_or_default();
+                return ProjectConfig { targets, ports };
+            }
+        }
+        dir = d.parent();
+    }
+    ProjectConfig::default()
+}
+
+fn parse_toml_string_array(raw: &str, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_array = false;
+    for line in raw.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if !in_array {
+            if let Some(rest) = trimmed.strip_prefix(key) {
+                let rest = rest.trim_start();
+                if let Some(after_eq) = rest.strip_prefix('=') {
+                    let after_eq = after_eq.trim_start();
+                    if let Some(after_br) = after_eq.strip_prefix('[') {
+                        in_array = true;
+                        extract_quoted_items(after_br, &mut out);
+                        if after_br.contains(']') {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            extract_quoted_items(trimmed, &mut out);
+            if trimmed.contains(']') {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn extract_quoted_items(s: &str, out: &mut Vec<String>) {
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == ']' {
+            break;
+        }
+        if c == '"' {
+            let mut item = String::new();
+            for nc in chars.by_ref() {
+                if nc == '"' {
+                    break;
+                }
+                item.push(nc);
+            }
+            if !item.is_empty() {
+                out.push(item);
+            }
+        }
+    }
+}
+
 /// Built-in registry of output port capabilities (`web`, `ios`, `macos`, `tui`).
 pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
     let portable_styles: &[&str] = &[
@@ -268,13 +361,23 @@ impl fmt::Display for BundleGap {
 }
 
 pub fn check_bundle_against_port(bundle: &Bundle, port_name: &str) -> Result<Vec<BundleGap>, String> {
-    let port = bundle
-        .get_port(port_name)
+    check_bundle_against_port_with_extras(bundle, port_name, &[])
+}
+
+pub fn check_bundle_against_port_with_extras(
+    bundle: &Bundle,
+    port_name: &str,
+    extra_ports: &[PortDef],
+) -> Result<Vec<BundleGap>, String> {
+    let port = extra_ports
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(port_name))
         .map(PortCapabilities::from_port_def)
+        .or_else(|| bundle.get_port(port_name).map(PortCapabilities::from_port_def))
         .or_else(|| builtin_port(port_name))
         .ok_or_else(|| {
             format!(
-                "unknown port '{}' (declare `port {} {{ ... }}` or use built-in: web, ios, macos, tui)",
+                "unknown port '{}' (pass `--port-manifest`, add it to `yuai.toml`, declare `port {} {{ ... }}`, or use built-in: web, ios, macos, tui)",
                 port_name, port_name
             )
         })?;
@@ -356,34 +459,45 @@ impl Diagnostic {
     }
 }
 
-/// Check a `.yuai` source file against target port names.
-/// Tries standalone single-file compilation first (for directories of independent files),
-/// and automatically falls back to full multi-file project compilation (`compile_file`)
-/// when the file uses cross-file `use` imports or custom `port` declarations from sibling files.
+/// Check a `.yuai` source file against target port names (auto-discovering `yuai.toml` port manifests).
 pub fn check_file(path: &std::path::Path, target_names: &[String]) -> Result<Vec<Diagnostic>, String> {
+    check_file_with_ports(path, target_names, &[])
+}
+
+/// Check a `.yuai` source file against target port names with explicit `.port.json` manifests
+/// plus automatic `yuai.toml` discovery.
+pub fn check_file_with_ports(
+    path: &std::path::Path,
+    target_names: &[String],
+    explicit_ports: &[PortDef],
+) -> Result<Vec<Diagnostic>, String> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+    let mut all_extra: Vec<PortDef> = explicit_ports.to_vec();
+    all_extra.extend(discover_project_config(path).ports);
+
     if let Ok(bundle) = compiler::compile(&source) {
-        if let Ok(diags) = check_source_with_bundle(&source, &bundle, target_names) {
+        if let Ok(diags) = check_source_with_bundle(&source, &bundle, target_names, &all_extra) {
             return Ok(diags);
         }
     }
     let bundle = compiler::compile_file(path).map_err(|e| e.to_string())?;
-    check_source_with_bundle(&source, &bundle, target_names)
+    check_source_with_bundle(&source, &bundle, target_names, &all_extra)
 }
 
 /// Check a `.yuai` source string against a list of target port names (supports custom `port` declarations).
 pub fn check_source(source: &str, target_names: &[String]) -> Result<Vec<Diagnostic>, String> {
     let bundle = compiler::compile(source).map_err(|e| e.to_string())?;
-    check_source_with_bundle(source, &bundle, target_names)
+    check_source_with_bundle(source, &bundle, target_names, &[])
 }
 
 fn check_source_with_bundle(
     source: &str,
     bundle: &Bundle,
     target_names: &[String],
+    extra_ports: &[PortDef],
 ) -> Result<Vec<Diagnostic>, String> {
-    let ports = resolve_ports_with_bundle(target_names, bundle)?;
+    let ports = resolve_ports_with_bundle(target_names, bundle, extra_ports)?;
     let scanned = scan_style_blocks(source);
     let lines: Vec<&str> = source.lines().collect();
     let mut diagnostics = Vec::new();
@@ -570,16 +684,19 @@ fn resolve_ports(names: &[String]) -> Result<Vec<PortCapabilities>, String> {
 fn resolve_ports_with_bundle(
     names: &[String],
     bundle: &Bundle,
+    extra_ports: &[PortDef],
 ) -> Result<Vec<PortCapabilities>, String> {
     let mut out = Vec::new();
     for n in names {
-        let p = bundle
-            .get_port(n)
+        let p = extra_ports
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(n))
             .map(PortCapabilities::from_port_def)
+            .or_else(|| bundle.get_port(n).map(PortCapabilities::from_port_def))
             .or_else(|| builtin_port(n))
             .ok_or_else(|| {
                 format!(
-                    "unknown target port '{}' (declare `port {} {{ ... }}` or use built-in: web, ios, macos, tui)",
+                    "unknown target port '{}' (pass `--port-manifest`, add it to `yuai.toml`, declare `port {} {{ ... }}`, or use built-in: web, ios, macos, tui)",
                     n, n
                 )
             })?;

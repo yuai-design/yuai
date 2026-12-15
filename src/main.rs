@@ -39,9 +39,12 @@ enum Commands {
     Check {
         /// Path to .yuai source or .ybc bundle
         input: PathBuf,
-        /// Comma-separated list of target ports (e.g. "web,ios,tui")
-        #[arg(short, long, value_delimiter = ',', required = true)]
+        /// Comma-separated list of target ports (e.g. "web,garnet"); defaults to `targets` in `yuai.toml`
+        #[arg(short, long, value_delimiter = ',')]
         targets: Vec<String>,
+        /// External `.port.json` manifest files (e.g. from `yuai-target-garnet/garnet.port.json`)
+        #[arg(short = 'p', long = "port-manifest")]
+        port_manifests: Vec<PathBuf>,
     },
     /// Automatically wrap target-incompatible style rules in `when target { ... }` blocks
     Fix {
@@ -199,12 +202,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&bundle.manifest_json())?);
         }
 
-        Commands::Check { input, targets } => {
+        Commands::Check {
+            input,
+            targets,
+            port_manifests,
+        } => {
+            let discovered = ports::discover_project_config(&input);
+            let effective_targets = if targets.is_empty() {
+                discovered.targets
+            } else {
+                targets
+            };
+            if effective_targets.is_empty() {
+                return Err("no targets specified (pass `--targets web,garnet` or set `targets = [...]` in `yuai.toml`)".into());
+            }
+            let mut extra_ports = ports::load_port_manifests(&port_manifests)?;
+            extra_ports.extend(discovered.ports);
+
             if input.extension().and_then(|s| s.to_str()) == Some("ybc") {
                 let bundle = Bundle::from_bytes(&fs::read(&input)?)?;
                 let mut total_gaps = 0usize;
-                for t in &targets {
-                    let gaps = ports::check_bundle_against_port(&bundle, t)?;
+                for t in &effective_targets {
+                    let gaps = ports::check_bundle_against_port_with_extras(&bundle, t, &extra_ports)?;
                     for g in &gaps {
                         eprintln!("error[E0101]: {}", g);
                     }
@@ -214,18 +233,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!(
                         "OK: {} satisfies all requires for targets [{}]",
                         input.display(),
-                        targets.join(", ")
+                        effective_targets.join(", ")
                     );
                 } else {
                     std::process::exit(1);
                 }
             } else {
-                let diags = ports::check_file(&input, &targets)?;
+                let diags = ports::check_file_with_ports(&input, &effective_targets, &extra_ports)?;
                 if diags.is_empty() {
                     println!(
                         "OK: {} is compatible with targets [{}]",
                         input.display(),
-                        targets.join(", ")
+                        effective_targets.join(", ")
                     );
                 } else {
                     let path_str = input.display().to_string();

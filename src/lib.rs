@@ -1668,6 +1668,97 @@ component Main {
         assert!(b2.patches.iter().any(|p| matches!(p, Patch::MoveChild { node_id, .. } if *node_id == id_b)));
     }
 
+    #[test]
+    fn external_port_manifests_and_yuai_toml_discovery() {
+        let tmp = std::env::temp_dir().join(format!(
+            "yuai-port-manifest-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::create_dir_all(tmp.join("ports")).unwrap();
+
+        // 1. Write an external `.port.json` manifest (matching `PortDef` schema)
+        let manifest_path = tmp.join("ports/garnet.port.json");
+        std::fs::write(
+            &manifest_path,
+            r#"{
+  "name": "garnet",
+  "form": "desktop",
+  "styles": ["padding", "color", "gpu-blur"],
+  "widgets": ["LineChart"],
+  "events": ["click", "hover"]
+}"#,
+        )
+        .unwrap();
+
+        // 2. Write `yuai.toml` referencing the port manifest and default targets
+        std::fs::write(
+            tmp.join("yuai.toml"),
+            r#"
+targets = ["garnet"]
+ports = ["ports/garnet.port.json"]
+"#,
+        )
+        .unwrap();
+
+        // 3. Write a `.yuai` file that uses `LineChart` and `gpu-blur` WITHOUT an inline `port garnet`
+        let view_path = tmp.join("src/App.yuai");
+        std::fs::write(
+            &view_path,
+            r#"
+widget LineChart {
+  property data : Any
+}
+
+component Main {
+  style card {
+    padding: 8px;
+    gpu-blur: 12px;
+  }
+  fun render {
+    <Column::card>
+      <LineChart data={[]} />
+    </Column>
+  }
+}
+"#,
+        )
+        .unwrap();
+
+        // Discovery from nested `src/App.yuai` finds `../yuai.toml` and loads `garnet.port.json`
+        let cfg = ports::discover_project_config(&view_path);
+        assert_eq!(cfg.targets, vec!["garnet".to_string()]);
+        assert_eq!(cfg.ports.len(), 1);
+        assert_eq!(cfg.ports[0].name, "garnet");
+
+        let loaded = ports::load_port_manifests(&[manifest_path.clone()]).expect("load manifest");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "garnet");
+
+        // Checking against `garnet` using discovered manifests succeeds with zero diagnostics
+        let diags_ok = ports::check_file_with_ports(&view_path, &cfg.targets, &loaded)
+            .expect("check_file_with_ports");
+        assert!(diags_ok.is_empty(), "unexpected diags: {:?}", diags_ok);
+
+        // Checking against `web` flags `gpu-blur` (not provided by web)
+        let diags_web = ports::check_file_with_ports(&view_path, &["web".into()], &loaded)
+            .expect("check_file_with_ports web");
+        assert!(!diags_web.is_empty(), "expected web diagnostic for gpu-blur");
+
+        // Checking a compiled `.ybc` bundle with external manifests also passes on `garnet`
+        let bundle = compile_file(&view_path).expect("compile_file");
+        let bundle_diags = ports::check_bundle_against_port_with_extras(
+            &bundle,
+            "garnet",
+            &loaded,
+        )
+        .expect("check bundle");
+        assert!(bundle_diags.is_empty(), "unexpected bundle diags: {:?}", bundle_diags);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     fn find_all_tag_ids(nodes: &[RenderedNode], target: &str) -> Vec<u32> {
         let mut out = Vec::new();
         for n in nodes {
