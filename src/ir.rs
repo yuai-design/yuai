@@ -6,7 +6,8 @@ pub const BUNDLE_VERSION: u16 = 5;
 
 /// Built-in portable UI primitive names (rendered natively by each Output Driver).
 pub const PORTABLE_PRIMITIVES: &[&str] = &[
-    "Box", "Column", "Row", "Heading", "Text", "Button", "Input", "Form", "List", "Item",
+    "Box", "Column", "Row", "Heading", "Text", "Span", "Code", "Link", "Button", "Input", "Form",
+    "List", "Item",
 ];
 
 pub fn is_portable_primitive(tag: &str) -> bool {
