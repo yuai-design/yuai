@@ -321,20 +321,11 @@ component App {
 "#;
         let bundle = compile(src).expect("compile full feature test");
 
-        // 1. Typed source codegen (JSON Contract Spec + Crystal, TS, Rust, Swift)
-        let spec_json = codegen::generate_bindings(&bundle, "json").expect("json spec");
+        // 1. Language-agnostic Contract Spec JSON
+        let spec_json = codegen::contract_spec_json(&bundle).expect("json spec");
         assert!(spec_json.contains("\"spec_version\": 1"));
         assert!(spec_json.contains("\"invalidates\""));
-        let cr = codegen::generate_bindings(&bundle, "crystal").expect("crystal codegen");
-        assert!(cr.contains("module TodosProvider"));
-        assert!(cr.contains("abstract def stream_onlineCount"));
-        let ts = codegen::generate_bindings(&bundle, "ts").expect("ts codegen");
-        assert!(ts.contains("export interface TodosProvider"));
-        assert!(ts.contains("onlineCount("));
-        let rs = codegen::generate_bindings(&bundle, "rust").expect("rust codegen");
-        assert!(rs.contains("pub trait TodosProvider"));
-        let sw = codegen::generate_bindings(&bundle, "swift").expect("swift codegen");
-        assert!(sw.contains("public protocol TodosProvider"));
+        assert!(spec_json.contains("\"onlineCount\""));
 
         // 2. Boot VM -> subscribes to both stream (DemandKind::Stream) and query (DemandKind::Query)
         let (mut vm, init_out) = Vm::init(bundle.clone(), Route::default());

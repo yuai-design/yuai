@@ -53,7 +53,7 @@ enum Commands {
         #[arg(short, long)]
         write: bool,
     },
-    /// Emit the language-agnostic Contract Spec JSON for external codegen/integration libraries
+    /// Emit the language-agnostic Contract Spec JSON for external language libraries
     Spec {
         /// Path to .yuai source or .ybc bundle
         input: PathBuf,
@@ -61,19 +61,36 @@ enum Commands {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
-    /// Generate typed external data source provider bindings (json, crystal, ts, rust, swift, or --plugin)
+    /// Pipe the Contract Spec JSON into an external codegen plugin (e.g. `yuai-codegen-ts`)
     Codegen {
         /// Path to .yuai source or .ybc bundle
         input: PathBuf,
-        /// Built-in target language: json, crystal, ts, rust, or swift
-        #[arg(short, long, default_value = "json")]
-        lang: String,
-        /// External codegen plugin executable (receives ContractSpec JSON on stdin, emits code on stdout)
+        /// External codegen plugin executable (receives ContractSpec JSON on stdin, writes code to stdout)
         #[arg(short, long)]
-        plugin: Option<String>,
+        plugin: String,
         /// Optional output file (defaults to stdout)
         #[arg(short, long)]
         out: Option<PathBuf>,
+    },
+    /// Build a static, SEO-indexable HTML site + .ybc + .css + embedded .ysnap for client hydration
+    BuildStatic {
+        /// Path to entry .yuai source file
+        input: PathBuf,
+        /// Output directory (e.g. "dist" or ".")
+        #[arg(short, long)]
+        out_dir: PathBuf,
+        /// Optional JSON data fixtures resolved at build time
+        #[arg(short, long)]
+        data: Option<PathBuf>,
+        /// Document <title>
+        #[arg(long, default_value = "Yuai App")]
+        title: String,
+        /// Document <meta name="description">
+        #[arg(long, default_value = "Built with Yuai")]
+        description: String,
+        /// Optional ES module script path for client-side Wasm hydration (e.g. "./hydrate.mjs")
+        #[arg(long)]
+        hydrate_script: Option<String>,
     },
     /// Run the Yuai Language Server (LSP over stdio)
     Lsp {
@@ -239,7 +256,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 compile_file(&input)?
             };
-            let spec_json = codegen::generate_bindings(&bundle, "json")?;
+            let spec_json = codegen::contract_spec_json(&bundle)?;
             if let Some(path) = out {
                 fs::write(&path, &spec_json)?;
                 println!("Wrote contract spec -> {}", path.display());
@@ -248,28 +265,105 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        Commands::Codegen {
-            input,
-            lang,
-            plugin,
-            out,
-        } => {
+        Commands::Codegen { input, plugin, out } => {
             let bundle = if input.extension().and_then(|s| s.to_str()) == Some("ybc") {
                 Bundle::from_bytes(&fs::read(&input)?)?
             } else {
                 compile_file(&input)?
             };
-            let generated = if let Some(plugin_cmd) = plugin {
-                codegen::run_codegen_plugin(&bundle, &plugin_cmd)?
-            } else {
-                codegen::generate_bindings(&bundle, &lang)?
-            };
+            let generated = codegen::run_codegen_plugin(&bundle, &plugin)?;
             if let Some(path) = out {
                 fs::write(&path, &generated)?;
                 println!("Generated bindings -> {}", path.display());
             } else {
                 print!("{}", generated);
             }
+        }
+
+        Commands::BuildStatic {
+            input,
+            out_dir,
+            data,
+            title,
+            description,
+            hydrate_script,
+        } => {
+            let bundle = compile_file(&input)?;
+            let bundle_bytes = bundle.to_bytes()?;
+            let css = html::compile_css(&bundle);
+
+            let fixtures: BTreeMap<String, serde_json::Value> = match data {
+                Some(p) => serde_json::from_str(&fs::read_to_string(p)?)?,
+                None => BTreeMap::new(),
+            };
+
+            let (mut vm, mut out) =
+                Vm::init_with_target(bundle, Route::default(), Target::web_desktop());
+
+            for _ in 0..8 {
+                let pending: Vec<_> = out
+                    .demands
+                    .iter()
+                    .filter_map(|d| match d {
+                        DemandOp::Subscribe {
+                            demand_id,
+                            source,
+                            query,
+                            ..
+                        }
+                        | DemandOp::Refresh {
+                            demand_id,
+                            source,
+                            query,
+                            ..
+                        } => Some((demand_id.clone(), format!("{}.{}", source, query))),
+                        _ => None,
+                    })
+                    .collect();
+
+                if pending.is_empty() {
+                    break;
+                }
+                let mut any_resolved = false;
+                for (demand_id, key) in pending {
+                    if let Some(val) = fixtures.get(&key) {
+                        out = vm.dispatch(InputEvent::DataResult {
+                            demand_id,
+                            ok: true,
+                            value: Value::from_json(val),
+                        });
+                        any_resolved = true;
+                    }
+                }
+                if !any_resolved {
+                    break;
+                }
+            }
+
+            let snap = vm.snapshot()?;
+            let index_html = html::render_static_document(
+                &vm.rendered,
+                &snap,
+                &title,
+                &description,
+                "./app.css",
+                hydrate_script.as_deref(),
+            );
+
+            fs::create_dir_all(&out_dir)?;
+            fs::write(out_dir.join("index.html"), &index_html)?;
+            fs::write(out_dir.join("app.ybc"), &bundle_bytes)?;
+            fs::write(out_dir.join("app.css"), &css)?;
+            fs::write(
+                out_dir.join("app.spec.json"),
+                codegen::contract_spec_json(&vm.bundle)?,
+            )?;
+
+            println!("Built static-hydrated Yuai site in {}:", out_dir.display());
+            println!("  index.html    ({} bytes, snapshot {} bytes)", index_html.len(), snap.len());
+            println!("  app.ybc       ({} bytes)", bundle_bytes.len());
+            println!("  app.css       ({} bytes)", css.len());
+            println!("  app.spec.json");
         }
 
         Commands::Lsp { targets } => {

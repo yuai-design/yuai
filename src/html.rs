@@ -156,6 +156,53 @@ pub fn render_nodes_html(nodes: &[RenderedNode]) -> String {
     out
 }
 
+/// Render a complete, SEO-indexable static HTML document that can seamlessly hydrate
+/// into a live client-side Wasm VM from its embedded `.ysnap` snapshot.
+pub fn render_static_document(
+    nodes: &[RenderedNode],
+    snapshot_bytes: &[u8],
+    title: &str,
+    description: &str,
+    css_href: &str,
+    hydrate_script: Option<&str>,
+) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(snapshot_bytes);
+    let body_html = render_nodes_html(nodes);
+    let script_tag = match hydrate_script {
+        Some(src) => format!(
+            "\n  <script type=\"module\" src=\"{}\"></script>",
+            escape_attr(src)
+        ),
+        None => String::new(),
+    };
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{title}</title>
+  <meta name="description" content="{desc}" />
+  <meta property="og:title" content="{title}" />
+  <meta property="og:description" content="{desc}" />
+  <meta property="og:type" content="website" />
+  <link rel="stylesheet" href="{css}" />
+</head>
+<body>
+  <div data-yuai-root>{body}</div>
+  <script id="yuai-snapshot" type="application/yuai-snapshot">{snap}</script>{script}
+</body>
+</html>
+"#,
+        title = escape_html(title),
+        desc = escape_attr(description),
+        css = escape_attr(css_href),
+        body = body_html,
+        snap = b64,
+        script = script_tag,
+    )
+}
+
 /// Render a full HTML fragment including lowered `<style>` and optional embedded base64 snapshot.
 pub fn render_ssr_fragment(
     bundle: &Bundle,
