@@ -1,17 +1,27 @@
 use crate::compiler;
-use crate::ir::{Bundle, BundleRequires, PortDef, TargetDef, TargetPredicate, PORTABLE_PRIMITIVES};
+use crate::ir::{
+    Bundle, BundleRequires, PortDef, StyleDef, StyleValue, StyleValueSchema, TargetDef,
+    TargetPredicate, PORTABLE_PRIMITIVES,
+};
 use crate::protocol::Target;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-/// Capability set provided by an output port driver (built-in or user-defined).
+/// Capability set provided by an output port driver (built-in or user-defined),
+/// optionally extended with 0..N compatible add-on packs.
 #[derive(Debug, Clone)]
 pub struct PortCapabilities {
     pub name: String,
     pub sample_target: Target,
+    pub packs: Vec<String>,
+    pub protocols: BTreeSet<String>,
     pub primitives: BTreeSet<String>,
     pub widgets: BTreeSet<String>,
     pub styles: BTreeSet<String>,
+    pub style_types: BTreeMap<String, StyleValueSchema>,
+    pub style_groups: BTreeMap<String, BTreeMap<String, StyleValueSchema>>,
+    /// Per-component allowed style map (`"web::img"` -> `{ "object-fit": Enum([...]), ... }`).
+    pub component_styles: BTreeMap<String, BTreeMap<String, StyleValueSchema>>,
     pub events: BTreeSet<String>,
     pub normalizes: BTreeMap<String, String>,
 }
@@ -48,6 +58,84 @@ impl PortCapabilities {
         self.primitives.contains(name) || self.normalizes.contains_key(name)
     }
 
+    pub fn provides_pack(&self, pack_name: &str) -> bool {
+        self.packs.iter().any(|p| p.eq_ignore_ascii_case(pack_name))
+    }
+
+    /// Look up the per-component allowed style schema map, if the target/pack defines one for `comp_name`.
+    pub fn allowed_styles_for(&self, comp_name: &str) -> Option<&BTreeMap<String, StyleValueSchema>> {
+        if let Some(m) = self.component_styles.get(comp_name) {
+            return Some(m);
+        }
+        if let Some((ns, short)) = comp_name.rsplit_once("::") {
+            if ns.eq_ignore_ascii_case(&self.name) {
+                return self.component_styles.get(short);
+            }
+        }
+        None
+    }
+
+    /// Attach a compatible add-on pack (e.g. `adwaita` onto `gtk4`, `shoelace` onto `web`).
+    pub fn attach_pack(&mut self, pack: &PortDef) -> Result<(), String> {
+        if !pack.is_compatible_with(&self.name) {
+            let expected = pack
+                .for_target
+                .as_deref()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| pack.compatible_targets.join(", "));
+            return Err(format!(
+                "pack '{}' requires target '{}' and cannot be attached to target '{}'",
+                pack.name, expected, self.name
+            ));
+        }
+        if !self.provides_pack(&pack.name) {
+            self.packs.push(pack.name.clone());
+            self.sample_target.packs.push(pack.name.clone());
+        }
+        for cap in &pack.capabilities {
+            if !self
+                .sample_target
+                .capabilities
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(cap))
+            {
+                self.sample_target.capabilities.push(cap.clone());
+            }
+        }
+        for proto in &pack.protocols {
+            self.protocols.insert(proto.clone());
+        }
+        for (k, v) in &pack.style_types {
+            self.style_types.insert(k.clone(), v.clone());
+        }
+        for (gname, props) in &pack.style_groups {
+            let entry = self.style_groups.entry(gname.clone()).or_default();
+            for (k, v) in props {
+                entry.insert(k.clone(), v.clone());
+            }
+        }
+        for s in pack.all_known_styles() {
+            self.styles.insert(s);
+        }
+        for e in &pack.events {
+            self.events.insert(e.clone());
+        }
+        for e in &pack.global_events {
+            self.events.insert(e.name.clone());
+        }
+        for w in &pack.widgets {
+            self.widgets.insert(format!("{}::{}", pack.name, w));
+        }
+        for c in &pack.components {
+            let qname = format!("{}::{}", pack.name, c.name);
+            self.widgets.insert(qname.clone());
+            if let Some(allowed) = pack.effective_component_styles(c, Some(&self.style_groups)) {
+                self.component_styles.insert(qname, allowed);
+            }
+        }
+        Ok(())
+    }
+
     /// Construct open-ended `PortCapabilities` from a `.yuai` `port` declaration or `.port.json` manifest.
     pub fn from_port_def(def: &PortDef) -> Self {
         let primitives = if def.primitives.is_empty() {
@@ -56,8 +144,19 @@ impl PortCapabilities {
             def.primitives.clone()
         };
         let mut widgets = def.widgets.clone();
+        let mut component_styles = BTreeMap::new();
         for c in &def.components {
             widgets.insert(c.name.clone());
+            let qname = format!("{}::{}", def.name, c.name);
+            widgets.insert(qname.clone());
+            if let Some(allowed) = def.effective_component_styles(c, None) {
+                component_styles.insert(qname, allowed.clone());
+                component_styles.insert(c.name.clone(), allowed);
+            }
+        }
+        let mut events = def.events.clone();
+        for e in &def.global_events {
+            events.insert(e.name.clone());
         }
         Self {
             name: def.name.clone(),
@@ -67,11 +166,17 @@ impl PortCapabilities {
                 scheme: "light".into(),
                 width: 1280,
                 capabilities: def.capabilities.clone(),
+                packs: Vec::new(),
             },
+            packs: Vec::new(),
+            protocols: def.protocols.iter().cloned().collect(),
             primitives,
             widgets,
-            styles: def.styles.clone(),
-            events: def.events.clone(),
+            styles: def.all_known_styles(),
+            style_types: def.style_types.clone(),
+            style_groups: def.style_groups.clone(),
+            component_styles,
+            events,
             normalizes: def.normalizes.clone(),
         }
     }
@@ -80,8 +185,16 @@ impl PortCapabilities {
     pub fn to_port_def(&self) -> PortDef {
         PortDef {
             name: self.name.clone(),
+            kind: "target".into(),
+            for_target: None,
+            compatible_targets: Vec::new(),
             form: self.sample_target.form.clone(),
             capabilities: self.sample_target.capabilities.clone(),
+            protocols: self.protocols.iter().cloned().collect(),
+            global_props: Vec::new(),
+            global_events: Vec::new(),
+            style_types: self.style_types.clone(),
+            style_groups: self.style_groups.clone(),
             primitives: self.primitives.clone(),
             widgets: self.widgets.clone(),
             components: Vec::new(),
@@ -93,12 +206,54 @@ impl PortCapabilities {
     }
 }
 
-/// Generate a `.yuai` `port` declaration from any `PortDef` (e.g. converted from `.port.json`).
+/// Generate a `.yuai` `port` or `pack` declaration from any `PortDef`.
 pub fn port_def_to_yuai(def: &PortDef) -> String {
-    let mut out = format!("port {} {{\n", def.name);
-    out.push_str(&format!("  form: {}\n", def.form));
+    let mut out = if def.is_pack() {
+        if def.compatible_targets.len() > 1 {
+            format!(
+                "pack {} for [{}] {{\n",
+                def.name,
+                def.compatible_targets.join(", ")
+            )
+        } else if let Some(ft) = &def.for_target {
+            format!("pack {} for {} {{\n", def.name, ft)
+        } else {
+            format!("pack {} {{\n", def.name)
+        }
+    } else {
+        format!("port {} {{\n", def.name)
+    };
+    if !def.is_pack() {
+        out.push_str(&format!("  form: {}\n", def.form));
+    }
     if !def.capabilities.is_empty() {
         out.push_str(&format!("  capabilities: [{}]\n", def.capabilities.join(", ")));
+    }
+    if !def.protocols.is_empty() {
+        out.push_str(&format!("  protocols: [{}]\n", def.protocols.join(", ")));
+    }
+    for p in &def.global_props {
+        if let Some(d) = &p.default {
+            out.push_str(&format!("  global property {}: {} = {}\n", p.name, p.ty, d.to_json()));
+        } else if p.required {
+            out.push_str(&format!("  global property {}: {}\n", p.name, p.ty));
+        } else {
+            out.push_str(&format!("  global property {}: {} = null\n", p.name, p.ty));
+        }
+    }
+    for ev in &def.global_events {
+        let ps: Vec<String> = ev.params.iter().map(|p| format!("{}: {}", p.name, p.ty)).collect();
+        out.push_str(&format!("  global event {}({})\n", ev.name, ps.join(", ")));
+    }
+    for (tname, schema) in &def.style_types {
+        out.push_str(&format!("  style_type {} = {}\n", tname, schema.to_yuai()));
+    }
+    for (gname, props) in &def.style_groups {
+        out.push_str(&format!("  style_group {} {{\n", gname));
+        for (k, v) in props {
+            out.push_str(&format!("    {}: {};\n", k, v.to_yuai()));
+        }
+        out.push_str("  }\n");
     }
     if !def.primitives.is_empty() {
         let items: Vec<&str> = def.primitives.iter().map(String::as_str).collect();
@@ -117,6 +272,15 @@ pub fn port_def_to_yuai(def: &PortDef) -> String {
     }
     for comp in &def.components {
         out.push_str(&format!("  provides component {} {{\n", comp.name));
+        if !comp.style_groups.is_empty() {
+            out.push_str(&format!("    styles: [{}]\n", comp.style_groups.join(", ")));
+        }
+        for (k, v) in &comp.styles {
+            out.push_str(&format!("    style {}: {};\n", k, v.to_yuai()));
+        }
+        if !comp.omit_styles.is_empty() {
+            out.push_str(&format!("    omit_styles: [{}]\n", comp.omit_styles.join(", ")));
+        }
         for p in &comp.properties {
             if let Some(d) = &p.default {
                 out.push_str(&format!("    property {} : {} = {}\n", p.name, p.ty, d.to_json()));
@@ -134,7 +298,9 @@ pub fn port_def_to_yuai(def: &PortDef) -> String {
                 .collect();
             out.push_str(&format!("    event {}({})\n", ev.name, ps.join(", ")));
         }
-        if comp.slots.default && !comp.slots.named.is_empty() {
+        if !comp.slots.default && comp.slots.named.is_empty() {
+            out.push_str("    slot none\n");
+        } else if comp.slots.default && !comp.slots.named.is_empty() {
             out.push_str("    slot default\n");
         }
         for s in &comp.slots.named {
@@ -161,30 +327,246 @@ pub fn port_def_to_yuai(def: &PortDef) -> String {
     out
 }
 
-/// Parse a `.port.json` manifest into a `PortDef`.
-pub fn port_def_from_json(json: &str) -> Result<PortDef, String> {
-    serde_json::from_str(json).map_err(|e| format!("invalid port manifest JSON: {}", e))
+/// Result of loading a target/pack manifest file (`.port.yuai`, `.pack.yuai`, `.port.json`, `.pack.json`, or `.yuai.json`).
+#[derive(Debug, Clone)]
+pub struct LoadedManifest {
+    pub ports: Vec<PortDef>,
+    pub bundle: Option<Bundle>,
 }
 
-/// Load external `.port.json` manifests (e.g. shipped by `yuai-target-garnet` or `yuai-target-web`).
+/// Parse a `.port.json` or full `.yuai.json` `Bundle` JSON into `LoadedManifest`.
+pub fn load_manifest_from_json(json: &str) -> Result<LoadedManifest, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid manifest JSON: {}", e))?;
+    // Full Yuai Bundle JSON (generated by `yuai to-json`) has `"version"` and `"ports"` + `"components"`
+    if val.get("version").is_some() && val.get("ports").is_some() && val.get("entry").is_some() {
+        let bundle: Bundle = serde_json::from_value(val)
+            .map_err(|e| format!("invalid Yuai bundle JSON: {}", e))?;
+        let ports = bundle.ports.clone();
+        return Ok(LoadedManifest {
+            ports,
+            bundle: Some(bundle),
+        });
+    }
+    let port: PortDef =
+        serde_json::from_value(val).map_err(|e| format!("invalid port manifest JSON: {}", e))?;
+    Ok(LoadedManifest {
+        ports: vec![port],
+        bundle: None,
+    })
+}
+
+/// Parse a `.port.json` (or single-port `.yuai.json` Bundle) into a `PortDef`.
+pub fn port_def_from_json(json: &str) -> Result<PortDef, String> {
+    let loaded = load_manifest_from_json(json)?;
+    loaded
+        .ports
+        .into_iter()
+        .next()
+        .ok_or_else(|| "manifest JSON contains no `port` or `pack` definitions".into())
+}
+
+/// Load a single manifest file (`.port.yuai`, `.pack.yuai`, `.port.json`, `.pack.json`, or `.yuai.json`).
+pub fn load_manifest_file(
+    path: &std::path::Path,
+    known_ports: &[PortDef],
+) -> Result<LoadedManifest, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read port manifest '{}': {}", path.display(), e))?;
+    if path.extension().and_then(|s| s.to_str()) == Some("yuai") {
+        let bundle = compiler::compile_with_ports(&raw, known_ports)
+            .map_err(|e| format!("failed to compile manifest '{}': {}", path.display(), e))?;
+        let ports = bundle.ports.clone();
+        Ok(LoadedManifest {
+            ports,
+            bundle: Some(bundle),
+        })
+    } else {
+        load_manifest_from_json(&raw)
+    }
+}
+
+/// Load external manifests (`.port.yuai`, `.pack.yuai`, `.port.json`, `.pack.json`, or `.yuai.json`).
 pub fn load_port_manifests(paths: &[std::path::PathBuf]) -> Result<Vec<PortDef>, String> {
-    let mut out = Vec::with_capacity(paths.len());
+    let mut out = Vec::new();
     for p in paths {
-        let raw = std::fs::read_to_string(p)
-            .map_err(|e| format!("failed to read port manifest '{}': {}", p.display(), e))?;
-        out.push(port_def_from_json(&raw)?);
+        let loaded = load_manifest_file(p, &out)?;
+        out.extend(loaded.ports);
     }
     Ok(out)
 }
 
+/// Load external manifests returning both `PortDef`s AND any compiled `Bundle`s (for `module std` adapters).
+pub fn load_manifest_bundles(
+    paths: &[std::path::PathBuf],
+) -> Result<(Vec<PortDef>, Vec<Bundle>), String> {
+    let mut ports = Vec::new();
+    let mut bundles = Vec::new();
+    for p in paths {
+        let loaded = load_manifest_file(p, &ports)?;
+        ports.extend(loaded.ports);
+        if let Some(b) = loaded.bundle {
+            if !b.components.is_empty()
+                || !b.styles.is_empty()
+                || !b.enums.is_empty()
+                || !b.functions.is_empty()
+            {
+                bundles.push(b);
+            }
+        }
+    }
+    Ok((ports, bundles))
+}
+
+/// Multi-pack composed target defined via `[targets.<name>]` in `yuai.toml`.
+#[derive(Debug, Clone)]
+pub struct ComposedTargetConfig {
+    pub alias: String,
+    pub base: PortDef,
+    pub packs: Vec<PortDef>,
+}
+
 /// Minimal project config loaded from `yuai.toml` (zero external TOML dependency).
+/// Supports both legacy `targets = [...]` + `ports = [...]` AND `[targets.<name>]` (`base = ...`, `packs = [...]`).
 #[derive(Debug, Clone, Default)]
 pub struct ProjectConfig {
     pub targets: Vec<String>,
     pub ports: Vec<PortDef>,
+    pub manifest_bundles: Vec<Bundle>,
+    pub composed_targets: Vec<ComposedTargetConfig>,
 }
 
-/// Walk up from `start_path` looking for `yuai.toml` and load its `targets = [...]` and `ports = [...]` manifests.
+impl ProjectConfig {
+    /// Parse a `yuai.toml` string rooted at `base_dir` for resolving relative manifest paths.
+    pub fn from_toml(raw: &str, base_dir: &std::path::Path) -> Result<Self, String> {
+        let mut cfg = Self::default();
+
+        // 1. Legacy top-level `targets = [...]` and `ports = [...]` (only outside `[section]` headers)
+        let mut top_level = String::new();
+        let mut sections: BTreeMap<String, String> = BTreeMap::new();
+        let mut current_section: Option<String> = None;
+        for line in raw.lines() {
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                let sec = trimmed[1..trimmed.len() - 1].trim().to_string();
+                current_section = Some(sec);
+                continue;
+            }
+            if let Some(sec) = &current_section {
+                let entry = sections.entry(sec.clone()).or_default();
+                entry.push_str(line);
+                entry.push('\n');
+            } else {
+                top_level.push_str(line);
+                top_level.push('\n');
+            }
+        }
+
+        cfg.targets = parse_toml_string_array(&top_level, "targets");
+        let port_paths: Vec<std::path::PathBuf> = parse_toml_string_array(&top_level, "ports")
+            .into_iter()
+            .map(|rel| base_dir.join(rel))
+            .collect();
+        if !port_paths.is_empty() {
+            let (ps, bs) = load_manifest_bundles(&port_paths)?;
+            cfg.ports.extend(ps);
+            cfg.manifest_bundles.extend(bs);
+        }
+
+        // 2. Composed `[targets.<name>]` sections (`base = "..."`, `packs = ["...", "..."]`)
+        for (sec_name, body) in &sections {
+            if let Some(target_alias) = sec_name.strip_prefix("targets.") {
+                let alias = target_alias.trim().to_string();
+                let base_rel = parse_toml_string_value(body, "base").ok_or_else(|| {
+                    format!(
+                        "[targets.{}] in yuai.toml is missing `base = \"...\"`",
+                        alias
+                    )
+                })?;
+                let base_loaded = load_manifest_file(&base_dir.join(&base_rel), &cfg.ports)?;
+                let base_port = base_loaded
+                    .ports
+                    .iter()
+                    .find(|p| !p.is_pack())
+                    .or_else(|| base_loaded.ports.first())
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "base manifest '{}' for [targets.{}] defines no `port`",
+                            base_rel, alias
+                        )
+                    })?;
+                if let Some(b) = base_loaded.bundle {
+                    if !b.components.is_empty()
+                        || !b.styles.is_empty()
+                        || !b.enums.is_empty()
+                        || !b.functions.is_empty()
+                    {
+                        cfg.manifest_bundles.push(b);
+                    }
+                }
+                for p in &base_loaded.ports {
+                    if !cfg.ports.iter().any(|ep| ep.name.eq_ignore_ascii_case(&p.name)) {
+                        cfg.ports.push(p.clone());
+                    }
+                }
+
+                let mut attached_packs = Vec::new();
+                for pack_rel in parse_toml_string_array(body, "packs") {
+                    let pack_loaded = load_manifest_file(&base_dir.join(&pack_rel), &cfg.ports)?;
+                    if let Some(b) = pack_loaded.bundle {
+                        if !b.components.is_empty()
+                            || !b.styles.is_empty()
+                            || !b.enums.is_empty()
+                            || !b.functions.is_empty()
+                        {
+                            cfg.manifest_bundles.push(b);
+                        }
+                    }
+                    for pk in pack_loaded.ports {
+                        if !pk.is_compatible_with(&base_port.name) {
+                            return Err(format!(
+                                "pack '{}' in [targets.{}] is not compatible with base target '{}'",
+                                pk.name, alias, base_port.name
+                            ));
+                        }
+                        if !cfg.ports.iter().any(|ep| ep.name.eq_ignore_ascii_case(&pk.name)) {
+                            cfg.ports.push(pk.clone());
+                        }
+                        attached_packs.push(pk);
+                    }
+                }
+
+                if !cfg.targets.iter().any(|t| t.eq_ignore_ascii_case(&alias)) {
+                    cfg.targets.push(alias.clone());
+                }
+                cfg.composed_targets.push(ComposedTargetConfig {
+                    alias,
+                    base: base_port,
+                    packs: attached_packs,
+                });
+            }
+        }
+
+        Ok(cfg)
+    }
+
+    /// Resolve composed `PortCapabilities` for a target name (alias or base port name).
+    pub fn resolve_composed(&self, name: &str) -> Result<Option<PortCapabilities>, String> {
+        if let Some(ct) = self.composed_targets.iter().find(|c| {
+            c.alias.eq_ignore_ascii_case(name) || c.base.name.eq_ignore_ascii_case(name)
+        }) {
+            let mut caps = PortCapabilities::from_port_def(&ct.base);
+            for pk in &ct.packs {
+                caps.attach_pack(pk)?;
+            }
+            return Ok(Some(caps));
+        }
+        Ok(None)
+    }
+}
+
+/// Walk up from `start_path` looking for `yuai.toml` and load its targets, ports, packs, and manifest bundles.
 pub fn discover_project_config(start_path: &std::path::Path) -> ProjectConfig {
     let mut dir = if start_path.is_dir() {
         Some(start_path)
@@ -195,18 +577,32 @@ pub fn discover_project_config(start_path: &std::path::Path) -> ProjectConfig {
         let cfg_path = d.join("yuai.toml");
         if cfg_path.is_file() {
             if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
-                let targets = parse_toml_string_array(&raw, "targets");
-                let port_paths: Vec<std::path::PathBuf> = parse_toml_string_array(&raw, "ports")
-                    .into_iter()
-                    .map(|rel| d.join(rel))
-                    .collect();
-                let ports = load_port_manifests(&port_paths).unwrap_or_default();
-                return ProjectConfig { targets, ports };
+                if let Ok(cfg) = ProjectConfig::from_toml(&raw, d) {
+                    return cfg;
+                }
             }
         }
         dir = d.parent();
     }
     ProjectConfig::default()
+}
+
+fn parse_toml_string_value(raw: &str, key: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = trimmed.strip_prefix(key) {
+            let rest = rest.trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let after_eq = after_eq.trim();
+                if let Some(stripped) = after_eq.strip_prefix('"') {
+                    if let Some(end) = stripped.find('"') {
+                        return Some(stripped[..end].to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_toml_string_array(raw: &str, key: &str) -> Vec<String> {
@@ -334,9 +730,14 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
             Some(PortCapabilities {
                 name: "web".into(),
                 sample_target: Target::web_desktop(),
+                packs: Vec::new(),
+                protocols: ["a11y", "tooltip", "focus", "shortcuts"].into_iter().map(String::from).collect(),
                 primitives,
                 widgets: BTreeSet::new(),
                 styles,
+                style_types: BTreeMap::new(),
+                style_groups: BTreeMap::new(),
+                component_styles: BTreeMap::new(),
                 events,
                 normalizes: BTreeMap::new(),
             })
@@ -370,9 +771,14 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
             Some(PortCapabilities {
                 name: "ios".into(),
                 sample_target: Target::ios(),
+                packs: Vec::new(),
+                protocols: ["a11y", "focus"].into_iter().map(String::from).collect(),
                 primitives,
                 widgets: BTreeSet::new(),
                 styles,
+                style_types: BTreeMap::new(),
+                style_groups: BTreeMap::new(),
+                component_styles: BTreeMap::new(),
                 events,
                 normalizes: BTreeMap::new(),
             })
@@ -405,9 +811,14 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
             Some(PortCapabilities {
                 name: "macos".into(),
                 sample_target: Target::macos(),
+                packs: Vec::new(),
+                protocols: ["a11y", "tooltip", "focus", "shortcuts"].into_iter().map(String::from).collect(),
                 primitives,
                 widgets: BTreeSet::new(),
                 styles,
+                style_types: BTreeMap::new(),
+                style_groups: BTreeMap::new(),
+                component_styles: BTreeMap::new(),
                 events,
                 normalizes: BTreeMap::new(),
             })
@@ -432,9 +843,14 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
             Some(PortCapabilities {
                 name: "tui".into(),
                 sample_target: Target::tui(),
+                packs: Vec::new(),
+                protocols: ["focus", "shortcuts"].into_iter().map(String::from).collect(),
                 primitives,
                 widgets: BTreeSet::new(),
                 styles,
+                style_types: BTreeMap::new(),
+                style_groups: BTreeMap::new(),
+                component_styles: BTreeMap::new(),
                 events,
                 normalizes,
             })
@@ -525,6 +941,7 @@ pub struct Diagnostic {
     pub line_text: String,
     pub missing_on: Vec<String>,
     pub supported_on: Vec<String>,
+    pub detail: Option<String>,
 }
 
 impl Diagnostic {
@@ -539,24 +956,41 @@ impl Diagnostic {
         let pad = " ".repeat(gutter.len());
         let caret_pad = " ".repeat(self.col.saturating_sub(1));
         let carets = "^".repeat(self.line_text.trim().len().max(1));
-        let mut out = if self.code == "E0104" {
-            format!(
+        let mut out = match self.code {
+            "E0104" => format!(
                 "error[{}]: target component `<{}>` is not provided by: {}\n",
                 self.code, self.prop_name, missing
-            )
-        } else {
-            format!(
+            ),
+            "E0105" => format!(
+                "error[{}]: style property `{}` is not valid on component ({})\n",
+                self.code,
+                self.prop_name,
+                self.detail.as_deref().unwrap_or(&missing)
+            ),
+            "E0106" => format!(
+                "error[{}]: invalid style value for `{}` ({})\n",
+                self.code,
+                self.prop_name,
+                self.detail.as_deref().unwrap_or(&missing)
+            ),
+            _ => format!(
                 "error[{}]: style property `{}` is not provided by: {}\n",
                 self.code, self.prop_name, missing
-            )
+            ),
         };
         out.push_str(&format!("{}--> {}:{}:{}\n", pad, path, self.line, self.col));
         out.push_str(&format!("{} |\n", pad));
         out.push_str(&format!("{} | {}\n", gutter, self.line_text));
-        out.push_str(&format!(
-            "{} | {}{} provided by: {}\n",
-            pad, caret_pad, carets, supported
-        ));
+        if self.code == "E0105" || self.code == "E0106" {
+            if let Some(ref d) = self.detail {
+                out.push_str(&format!("{} | {}{} {}\n", pad, caret_pad, carets, d));
+            }
+        } else {
+            out.push_str(&format!(
+                "{} | {}{} provided by: {}\n",
+                pad, caret_pad, carets, supported
+            ));
+        }
         if !self.supported_on.is_empty() {
             if self.code == "E0104" {
                 out.push_str(&format!(
@@ -565,7 +999,7 @@ impl Diagnostic {
                     self.prop_name,
                     self.supported_on.join(" || port(")
                 ));
-            } else {
+            } else if self.code == "E0102" || self.code == "E0103" {
                 out.push_str(&format!(
                     "{} = help: run `yuai fix {} --targets ...` to automatically scope incompatible rules\n",
                     pad, path
@@ -581,8 +1015,8 @@ pub fn check_file(path: &std::path::Path, target_names: &[String]) -> Result<Vec
     check_file_with_ports(path, target_names, &[])
 }
 
-/// Check a `.yuai` source file against target port names with explicit `.port.json` manifests
-/// plus automatic `yuai.toml` discovery.
+/// Check a `.yuai` source file against target port names with explicit `.port.yuai`/`.port.json` manifests
+/// plus automatic `yuai.toml` discovery (including multi-pack `[targets.<name>]` compositions).
 pub fn check_file_with_ports(
     path: &std::path::Path,
     target_names: &[String],
@@ -590,16 +1024,40 @@ pub fn check_file_with_ports(
 ) -> Result<Vec<Diagnostic>, String> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+    let cfg = discover_project_config(path);
     let mut all_extra: Vec<PortDef> = explicit_ports.to_vec();
-    all_extra.extend(discover_project_config(path).ports);
+    for dp in &cfg.ports {
+        if !all_extra.iter().any(|p| p.name.eq_ignore_ascii_case(&dp.name)) {
+            all_extra.push(dp.clone());
+        }
+    }
 
-    if let Ok(bundle) = compiler::compile_with_ports(&source, &all_extra) {
-        if let Ok(diags) = check_source_with_bundle(&source, &bundle, target_names, &all_extra) {
+    // Pre-resolve active targets so inactive `when target` arms can be pruned during compilation
+    let active_sample_targets: Option<Vec<Target>> =
+        resolve_ports_with_config(target_names, None, &all_extra, Some(&cfg))
+            .ok()
+            .map(|ps| ps.into_iter().map(|p| p.sample_target).collect());
+
+    if let Ok(bundle) = compiler::compile_with_options(
+        &source,
+        &all_extra,
+        &cfg.manifest_bundles,
+        active_sample_targets.as_deref(),
+    ) {
+        if let Ok(diags) =
+            check_source_with_bundle_and_config(&source, &bundle, target_names, &all_extra, Some(&cfg))
+        {
             return Ok(diags);
         }
     }
-    let bundle = compiler::compile_file_with_ports(path, &all_extra).map_err(|e| e.to_string())?;
-    check_source_with_bundle(&source, &bundle, target_names, &all_extra)
+    let bundle = compiler::compile_file_with_options(
+        path,
+        &all_extra,
+        &cfg.manifest_bundles,
+        active_sample_targets.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    check_source_with_bundle_and_config(&source, &bundle, target_names, &all_extra, Some(&cfg))
 }
 
 /// Check a `.yuai` source string against a list of target port names (supports custom `port` declarations).
@@ -607,23 +1065,45 @@ pub fn check_source(source: &str, target_names: &[String]) -> Result<Vec<Diagnos
     check_source_with_ports(source, target_names, &[])
 }
 
-/// Check a `.yuai` source string against target port names with external `.port.json` manifests.
+/// Check a `.yuai` source string against target port names with external manifests.
 pub fn check_source_with_ports(
     source: &str,
     target_names: &[String],
     extra_ports: &[PortDef],
 ) -> Result<Vec<Diagnostic>, String> {
-    let bundle = compiler::compile_with_ports(source, extra_ports).map_err(|e| e.to_string())?;
-    check_source_with_bundle(source, &bundle, target_names, extra_ports)
+    check_source_with_config(source, target_names, extra_ports, &[], None)
 }
 
-fn check_source_with_bundle(
+/// Check a `.yuai` source string with explicit ports, manifest bundles (`module std`), and optional `ProjectConfig`.
+pub fn check_source_with_config(
+    source: &str,
+    target_names: &[String],
+    extra_ports: &[PortDef],
+    manifest_bundles: &[Bundle],
+    cfg: Option<&ProjectConfig>,
+) -> Result<Vec<Diagnostic>, String> {
+    let active_sample_targets: Option<Vec<Target>> =
+        resolve_ports_with_config(target_names, None, extra_ports, cfg)
+            .ok()
+            .map(|ps| ps.into_iter().map(|p| p.sample_target).collect());
+    let bundle = compiler::compile_with_options(
+        source,
+        extra_ports,
+        manifest_bundles,
+        active_sample_targets.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    check_source_with_bundle_and_config(source, &bundle, target_names, extra_ports, cfg)
+}
+
+fn check_source_with_bundle_and_config(
     source: &str,
     bundle: &Bundle,
     target_names: &[String],
     extra_ports: &[PortDef],
+    cfg: Option<&ProjectConfig>,
 ) -> Result<Vec<Diagnostic>, String> {
-    let ports = resolve_ports_with_bundle(target_names, bundle, extra_ports)?;
+    let ports = resolve_ports_with_config(target_names, Some(bundle), extra_ports, cfg)?;
     let scanned = scan_style_blocks(source);
     let lines: Vec<&str> = source.lines().collect();
     let mut diagnostics = Vec::new();
@@ -649,6 +1129,7 @@ fn check_source_with_bundle(
                     line_text: lines.get(prop.line.saturating_sub(1)).copied().unwrap_or("").to_string(),
                     missing_on: missing,
                     supported_on: supported,
+                    detail: None,
                 });
             }
         }
@@ -682,6 +1163,7 @@ fn check_source_with_bundle(
                             line_text: lines.get(prop.line.saturating_sub(1)).copied().unwrap_or("").to_string(),
                             missing_on: missing,
                             supported_on: supported,
+                            detail: None,
                         });
                     }
                 }
@@ -689,12 +1171,13 @@ fn check_source_with_bundle(
         }
     }
 
-    // Check target-provided components (e.g. `<gtk4::HeaderBar />`) are guarded by `when target`
-    // whenever checking against targets that do not provide them (`E0104`).
+    // Check target/pack components (`E0104`), per-component style membership (`E0105`),
+    // and static style value schemas (`E0106`).
     let port_refs: Vec<&PortCapabilities> = ports.iter().collect();
     for comp in &bundle.components {
         check_target_components_in_nodes(
             bundle,
+            comp,
             &comp.render,
             &port_refs,
             &lines,
@@ -705,8 +1188,105 @@ fn check_source_with_bundle(
     Ok(diagnostics)
 }
 
+fn check_style_on_component(
+    bundle: &Bundle,
+    comp_name: &str,
+    style: &StyleDef,
+    active_ports: &[&PortCapabilities],
+    lines: &[&str],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let check_props = |props: &[crate::ir::StyleProp],
+                       ports_slice: &[&PortCapabilities],
+                       diags: &mut Vec<Diagnostic>| {
+        for prop in props {
+            for p in ports_slice {
+                if !p.provides_widget(comp_name) {
+                    continue;
+                }
+                let Some(allowed_map) = p.allowed_styles_for(comp_name) else {
+                    continue;
+                };
+                if prop.name.starts_with("--")
+                    && (p.name.eq_ignore_ascii_case("web")
+                        || p.sample_target
+                            .capabilities
+                            .iter()
+                            .any(|c| c == "css_custom_properties"))
+                {
+                    continue;
+                }
+                if let Some(schema) = allowed_map.get(&prop.name) {
+                    if let StyleValue::Static(raw_val) = &prop.value {
+                        if let Err(reason) = schema.validate(raw_val, &p.style_types) {
+                            let (line_no, col_no, line_text) =
+                                find_prop_location(lines, &prop.name);
+                            diags.push(Diagnostic {
+                                code: "E0106",
+                                prop_name: prop.name.clone(),
+                                line: line_no,
+                                col: col_no,
+                                line_text,
+                                missing_on: vec![p.name.clone()],
+                                supported_on: Vec::new(),
+                                detail: Some(format!(
+                                    "on `<{}>` (target `{}`): {}",
+                                    comp_name, p.name, reason
+                                )),
+                            });
+                        }
+                    }
+                } else {
+                    let (line_no, col_no, line_text) = find_prop_location(lines, &prop.name);
+                    diags.push(Diagnostic {
+                        code: "E0105",
+                        prop_name: prop.name.clone(),
+                        line: line_no,
+                        col: col_no,
+                        line_text,
+                        missing_on: vec![p.name.clone()],
+                        supported_on: Vec::new(),
+                        detail: Some(format!(
+                            "component `<{}>` on target `{}` does not accept style `{}`",
+                            comp_name, p.name, prop.name
+                        )),
+                    });
+                }
+            }
+        }
+    };
+
+    check_props(&style.props, active_ports, diagnostics);
+    for rule in &style.rules {
+        let narrowed: Vec<&PortCapabilities> = active_ports
+            .iter()
+            .copied()
+            .filter(|p| target_matches_port_pred(&p.sample_target, &rule.predicate, &bundle.targets))
+            .collect();
+        if !narrowed.is_empty() {
+            check_props(&rule.props, &narrowed, diagnostics);
+        }
+    }
+    for srule in &style.state_rules {
+        check_props(&srule.props, active_ports, diagnostics);
+    }
+}
+
+fn find_prop_location(lines: &[&str], prop_name: &str) -> (usize, usize, String) {
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some(pos) = line.find(prop_name) {
+            let after = &line[pos + prop_name.len()..];
+            if after.trim_start().starts_with(':') {
+                return (idx + 1, pos + 1, (*line).to_string());
+            }
+        }
+    }
+    (1, 1, lines.first().copied().unwrap_or("").to_string())
+}
+
 fn check_target_components_in_nodes(
     bundle: &Bundle,
+    enclosing: &crate::ir::ComponentDef,
     nodes: &[crate::ir::UiNode],
     active_ports: &[&PortCapabilities],
     lines: &[&str],
@@ -743,12 +1323,27 @@ fn check_target_components_in_nodes(
                     for p in &narrowed {
                         matched_earlier.insert(p.name.clone());
                     }
-                    check_target_components_in_nodes(bundle, body, &narrowed, lines, diagnostics);
+                    check_target_components_in_nodes(
+                        bundle,
+                        enclosing,
+                        body,
+                        &narrowed,
+                        lines,
+                        diagnostics,
+                    );
                 }
             }
-            UiNode::ComponentRef { name, children, .. } => {
+            UiNode::ComponentRef {
+                name,
+                style_ref,
+                extra_styles,
+                children,
+                ..
+            } => {
                 if let Some(wdef) = bundle.get_widget(name) {
-                    if wdef.provider_port.is_some() && wdef.fallback.is_empty() {
+                    if (wdef.provider_port.is_some() || wdef.provider_pack.is_some())
+                        && wdef.fallback.is_empty()
+                    {
                         let mut missing = Vec::new();
                         let mut supported = Vec::new();
                         for p in active_ports {
@@ -769,30 +1364,86 @@ fn check_target_components_in_nodes(
                                 line_text,
                                 missing_on: missing,
                                 supported_on: supported,
+                                detail: None,
                             });
                         }
                     }
+                    // Validate per-component styles (E0105) & static value schemas (E0106)
+                    for sref in style_ref.iter().chain(extra_styles.iter()) {
+                        if let Some(sdef) = bundle.resolve_style(enclosing, &sref.name) {
+                            check_style_on_component(
+                                bundle,
+                                name,
+                                sdef,
+                                active_ports,
+                                lines,
+                                diagnostics,
+                            );
+                        }
+                    }
                 }
-                check_target_components_in_nodes(bundle, children, active_ports, lines, diagnostics);
+                check_target_components_in_nodes(
+                    bundle,
+                    enclosing,
+                    children,
+                    active_ports,
+                    lines,
+                    diagnostics,
+                );
             }
             UiNode::Element { children, .. } | UiNode::SlotFill { children, .. } => {
-                check_target_components_in_nodes(bundle, children, active_ports, lines, diagnostics);
+                check_target_components_in_nodes(
+                    bundle,
+                    enclosing,
+                    children,
+                    active_ports,
+                    lines,
+                    diagnostics,
+                );
             }
             UiNode::WhenValue { arms, .. } => {
                 for (_, body) in arms {
-                    check_target_components_in_nodes(bundle, body, active_ports, lines, diagnostics);
+                    check_target_components_in_nodes(
+                        bundle,
+                        enclosing,
+                        body,
+                        active_ports,
+                        lines,
+                        diagnostics,
+                    );
                 }
             }
             UiNode::Let { body, .. } | UiNode::For { body, .. } => {
-                check_target_components_in_nodes(bundle, body, active_ports, lines, diagnostics);
+                check_target_components_in_nodes(
+                    bundle,
+                    enclosing,
+                    body,
+                    active_ports,
+                    lines,
+                    diagnostics,
+                );
             }
             UiNode::If {
                 then_branch,
                 else_branch,
                 ..
             } => {
-                check_target_components_in_nodes(bundle, then_branch, active_ports, lines, diagnostics);
-                check_target_components_in_nodes(bundle, else_branch, active_ports, lines, diagnostics);
+                check_target_components_in_nodes(
+                    bundle,
+                    enclosing,
+                    then_branch,
+                    active_ports,
+                    lines,
+                    diagnostics,
+                );
+                check_target_components_in_nodes(
+                    bundle,
+                    enclosing,
+                    else_branch,
+                    active_ports,
+                    lines,
+                    diagnostics,
+                );
             }
             UiNode::TextStatic(_)
             | UiNode::TextExpr(_)
@@ -865,6 +1516,7 @@ pub fn fix_source(source: &str, target_names: &[String]) -> Result<FixResult, St
                     line_text: lines.get(prop.line.saturating_sub(1)).copied().unwrap_or("").to_string(),
                     missing_on: missing,
                     supported_on: supported,
+                    detail: None,
                 });
                 continue;
             }
@@ -933,18 +1585,29 @@ fn resolve_ports(names: &[String]) -> Result<Vec<PortCapabilities>, String> {
     Ok(out)
 }
 
-fn resolve_ports_with_bundle(
+fn resolve_ports_with_config(
     names: &[String],
-    bundle: &Bundle,
+    bundle: Option<&Bundle>,
     extra_ports: &[PortDef],
+    cfg: Option<&ProjectConfig>,
 ) -> Result<Vec<PortCapabilities>, String> {
     let mut out = Vec::new();
     for n in names {
-        let p = extra_ports
+        if let Some(c) = cfg {
+            if let Some(composed) = c.resolve_composed(n)? {
+                out.push(composed);
+                continue;
+            }
+        }
+        let mut caps = extra_ports
             .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(n))
+            .find(|p| !p.is_pack() && p.name.eq_ignore_ascii_case(n))
             .map(PortCapabilities::from_port_def)
-            .or_else(|| bundle.get_port(n).map(PortCapabilities::from_port_def))
+            .or_else(|| {
+                bundle
+                    .and_then(|b| b.ports.iter().find(|p| !p.is_pack() && p.name.eq_ignore_ascii_case(n)))
+                    .map(PortCapabilities::from_port_def)
+            })
             .or_else(|| builtin_port(n))
             .ok_or_else(|| {
                 format!(
@@ -952,7 +1615,20 @@ fn resolve_ports_with_bundle(
                     n, n
                 )
             })?;
-        out.push(p);
+
+        // Auto-attach any explicitly supplied or inline-declared packs compatible with this target
+        let mut seen_packs: BTreeSet<String> = BTreeSet::new();
+        let target_name = caps.name.clone();
+        for pk in extra_ports
+            .iter()
+            .chain(bundle.map(|b| b.ports.as_slice()).unwrap_or(&[]).iter())
+            .filter(|p| p.is_pack() && p.is_compatible_with(&target_name))
+        {
+            if seen_packs.insert(pk.name.to_ascii_lowercase()) {
+                caps.attach_pack(pk)?;
+            }
+        }
+        out.push(caps);
     }
     Ok(out)
 }
@@ -960,6 +1636,12 @@ fn resolve_ports_with_bundle(
 fn target_matches_port_pred(target: &Target, pred: &TargetPredicate, named: &[TargetDef]) -> bool {
     match pred {
         TargetPredicate::Port(p) => target.port.eq_ignore_ascii_case(p),
+        TargetPredicate::Pack(p) => target.packs.iter().any(|k| k.eq_ignore_ascii_case(p)),
+        TargetPredicate::Not(inner) => match inner.as_ref() {
+            TargetPredicate::Port(p) => !target.port.eq_ignore_ascii_case(p),
+            TargetPredicate::Pack(p) => !target.packs.iter().any(|k| k.eq_ignore_ascii_case(p)),
+            _ => true,
+        },
         TargetPredicate::Named(name) => named
             .iter()
             .find(|t| t.name == *name)

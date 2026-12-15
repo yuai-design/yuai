@@ -2,7 +2,28 @@ use crate::value::Value;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const BUNDLE_VERSION: u16 = 10;
+pub const BUNDLE_VERSION: u16 = 11;
+
+/// Language-owned semantic attributes (`yuai:*`) valid on any component across any target.
+/// Targets translate these to native accessibility, testing, tooltip, and focus APIs.
+pub const YUAI_PROTOCOL_ATTRS: &[&str] = &[
+    "yuai:key",
+    "yuai:test-id",
+    "yuai:role",
+    "yuai:label",
+    "yuai:hint",
+    "yuai:live",
+    "yuai:expanded",
+    "yuai:selected",
+    "yuai:disabled",
+    "yuai:tooltip",
+    "yuai:autofocus",
+    "yuai:focus-trap",
+];
+
+pub fn is_yuai_protocol_attr(name: &str) -> bool {
+    YUAI_PROTOCOL_ATTRS.contains(&name)
+}
 
 /// Built-in portable UI primitive names (rendered natively by each Output Driver).
 pub const PORTABLE_PRIMITIVES: &[&str] = &[
@@ -77,6 +98,14 @@ impl Bundle {
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, postcard::Error> {
         postcard::from_bytes(bytes)
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
     }
 
     pub fn get_component(&self, name: &str) -> Option<&ComponentDef> {
@@ -338,8 +367,414 @@ impl Default for PortComponentSlots {
     }
 }
 
-/// Typed component schema shipped by an output port (`.port.json` or `port foo { provides component Bar { ... } }`).
-/// Auto-wrapped by the compiler into a module named after the port (`<port::Component />` or `use port::Component`).
+/// Typed value grammar for a target style property.
+/// Serializes ergonomically in JSON (`"color"`, `["solid", "dashed"]`, `{"kind": "dimension", "units": ["px", "rem"]}`)
+/// and compactly via a tagged wire enum in binary formats (`postcard` `.ybc`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum StyleValueSchema {
+    Any,
+    Color,
+    String,
+    Dimension {
+        units: Vec<String>,
+    },
+    Number {
+        min: Option<f64>,
+        max: Option<f64>,
+    },
+    Enum(Vec<String>),
+    Named(String),
+}
+
+impl Default for StyleValueSchema {
+    fn default() -> Self {
+        Self::Any
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireStyleValueSchema {
+    Any,
+    Color,
+    String,
+    Dimension(Vec<String>),
+    Number(Option<f64>, Option<f64>),
+    Enum(Vec<String>),
+    Named(String),
+}
+
+impl From<&StyleValueSchema> for WireStyleValueSchema {
+    fn from(s: &StyleValueSchema) -> Self {
+        match s {
+            StyleValueSchema::Any => Self::Any,
+            StyleValueSchema::Color => Self::Color,
+            StyleValueSchema::String => Self::String,
+            StyleValueSchema::Dimension { units } => Self::Dimension(units.clone()),
+            StyleValueSchema::Number { min, max } => Self::Number(*min, *max),
+            StyleValueSchema::Enum(v) => Self::Enum(v.clone()),
+            StyleValueSchema::Named(n) => Self::Named(n.clone()),
+        }
+    }
+}
+
+impl From<WireStyleValueSchema> for StyleValueSchema {
+    fn from(w: WireStyleValueSchema) -> Self {
+        match w {
+            WireStyleValueSchema::Any => Self::Any,
+            WireStyleValueSchema::Color => Self::Color,
+            WireStyleValueSchema::String => Self::String,
+            WireStyleValueSchema::Dimension(units) => Self::Dimension { units },
+            WireStyleValueSchema::Number(min, max) => Self::Number { min, max },
+            WireStyleValueSchema::Enum(v) => Self::Enum(v),
+            WireStyleValueSchema::Named(n) => Self::Named(n),
+        }
+    }
+}
+
+impl Serialize for StyleValueSchema {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if !s.is_human_readable() {
+            return WireStyleValueSchema::from(self).serialize(s);
+        }
+        match self {
+            StyleValueSchema::Any => "any".serialize(s),
+            StyleValueSchema::Color => "color".serialize(s),
+            StyleValueSchema::String => "string".serialize(s),
+            StyleValueSchema::Named(name) => name.serialize(s),
+            StyleValueSchema::Enum(vals) => vals.serialize(s),
+            StyleValueSchema::Dimension { units } => {
+                let mut m = serde_json::Map::new();
+                m.insert("kind".into(), serde_json::Value::String("dimension".into()));
+                if !units.is_empty() {
+                    m.insert(
+                        "units".into(),
+                        serde_json::Value::Array(
+                            units
+                                .iter()
+                                .map(|u| serde_json::Value::String(u.clone()))
+                                .collect(),
+                        ),
+                    );
+                }
+                serde_json::Value::Object(m).serialize(s)
+            }
+            StyleValueSchema::Number { min, max } => {
+                let mut m = serde_json::Map::new();
+                m.insert("kind".into(), serde_json::Value::String("number".into()));
+                if let Some(lo) = min {
+                    if let Some(n) = serde_json::Number::from_f64(*lo) {
+                        m.insert("min".into(), serde_json::Value::Number(n));
+                    }
+                }
+                if let Some(hi) = max {
+                    if let Some(n) = serde_json::Number::from_f64(*hi) {
+                        m.insert("max".into(), serde_json::Value::Number(n));
+                    }
+                }
+                serde_json::Value::Object(m).serialize(s)
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StyleValueSchema {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        if !d.is_human_readable() {
+            return WireStyleValueSchema::deserialize(d).map(Into::into);
+        }
+        let jv = serde_json::Value::deserialize(d)?;
+        match jv {
+            serde_json::Value::String(s) => match s.as_str() {
+                "any" => Ok(StyleValueSchema::Any),
+                "color" => Ok(StyleValueSchema::Color),
+                "string" => Ok(StyleValueSchema::String),
+                "number" => Ok(StyleValueSchema::Number {
+                    min: None,
+                    max: None,
+                }),
+                "dimension" => Ok(StyleValueSchema::Dimension { units: Vec::new() }),
+                other => Ok(StyleValueSchema::Named(other.to_string())),
+            },
+            serde_json::Value::Array(arr) => {
+                let mut vals = Vec::with_capacity(arr.len());
+                for item in arr {
+                    if let Some(st) = item.as_str() {
+                        vals.push(st.to_string());
+                    } else {
+                        return Err(serde::de::Error::custom(
+                            "style enum schema array entries must be strings",
+                        ));
+                    }
+                }
+                Ok(StyleValueSchema::Enum(vals))
+            }
+            serde_json::Value::Object(map) => {
+                let kind = map
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("any");
+                match kind {
+                    "dimension" => {
+                        let units = map
+                            .get("units")
+                            .and_then(|v| v.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Ok(StyleValueSchema::Dimension { units })
+                    }
+                    "number" => {
+                        let min = map.get("min").and_then(|v| v.as_f64());
+                        let max = map.get("max").and_then(|v| v.as_f64());
+                        Ok(StyleValueSchema::Number { min, max })
+                    }
+                    "enum" => {
+                        let vals = map
+                            .get("values")
+                            .and_then(|v| v.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Ok(StyleValueSchema::Enum(vals))
+                    }
+                    "color" => Ok(StyleValueSchema::Color),
+                    "string" => Ok(StyleValueSchema::String),
+                    "named" => {
+                        let name = map
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("any")
+                            .to_string();
+                        Ok(StyleValueSchema::Named(name))
+                    }
+                    _ => Ok(StyleValueSchema::Any),
+                }
+            }
+            _ => Err(serde::de::Error::custom(
+                "invalid style value schema (expected string, string array, or schema object)",
+            )),
+        }
+    }
+}
+
+impl StyleValueSchema {
+    /// Format this schema back to Yuai `port` syntax.
+    pub fn to_yuai(&self) -> String {
+        match self {
+            StyleValueSchema::Any => "any".into(),
+            StyleValueSchema::Color => "color".into(),
+            StyleValueSchema::String => "string".into(),
+            StyleValueSchema::Named(n) => n.clone(),
+            StyleValueSchema::Dimension { units } => {
+                if units.is_empty() {
+                    "dimension".into()
+                } else {
+                    format!("dimension({})", units.join(", "))
+                }
+            }
+            StyleValueSchema::Number { min, max } => match (min, max) {
+                (Some(lo), Some(hi)) => format!("number({}..{})", lo, hi),
+                (Some(lo), None) => format!("number({}..)", lo),
+                (None, Some(hi)) => format!("number(..{})", hi),
+                (None, None) => "number".into(),
+            },
+            StyleValueSchema::Enum(vals) => vals.join(" | "),
+        }
+    }
+
+    /// Validate a static style property value against this schema.
+    pub fn validate(
+        &self,
+        raw: &str,
+        style_types: &BTreeMap<String, StyleValueSchema>,
+    ) -> Result<(), String> {
+        self.validate_depth(raw, style_types, 0)
+    }
+
+    fn validate_depth(
+        &self,
+        raw: &str,
+        style_types: &BTreeMap<String, StyleValueSchema>,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 8 {
+            return Ok(());
+        }
+        let val = raw.trim();
+        if val.is_empty() {
+            return Ok(());
+        }
+        // Theme tokens, CSS variables, template interpolations, and global keywords always pass static validation.
+        if val.starts_with('$')
+            || val.contains("var(")
+            || val.contains("#{")
+            || matches!(
+                val.to_ascii_lowercase().as_str(),
+                "inherit" | "initial" | "unset" | "revert"
+            )
+        {
+            return Ok(());
+        }
+        match self {
+            StyleValueSchema::Any | StyleValueSchema::String => Ok(()),
+            StyleValueSchema::Named(name) => {
+                if let Some(resolved) = style_types.get(name) {
+                    resolved.validate_depth(val, style_types, depth + 1)
+                } else {
+                    Ok(())
+                }
+            }
+            StyleValueSchema::Enum(opts) => {
+                if opts.is_empty()
+                    || opts.iter().any(|o| o.eq_ignore_ascii_case(val))
+                {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "expected one of [{}], got '{}'",
+                        opts.join(", "),
+                        val
+                    ))
+                }
+            }
+            StyleValueSchema::Number { min, max } => {
+                let n: f64 = val.parse().map_err(|_| {
+                    format!("expected numeric value, got '{}'", val)
+                })?;
+                if let Some(lo) = min {
+                    if n < *lo {
+                        return Err(format!("value {} is below minimum {}", n, lo));
+                    }
+                }
+                if let Some(hi) = max {
+                    if n > *hi {
+                        return Err(format!("value {} exceeds maximum {}", n, hi));
+                    }
+                }
+                Ok(())
+            }
+            StyleValueSchema::Dimension { units } => {
+                // Support CSS functions (`calc(...)`, `min(...)`, `max(...)`, `clamp(...)`).
+                let lower = val.to_ascii_lowercase();
+                if lower.starts_with("calc(")
+                    || lower.starts_with("min(")
+                    || lower.starts_with("max(")
+                    || lower.starts_with("clamp(")
+                {
+                    return Ok(());
+                }
+                for tok in val.split_whitespace() {
+                    let t = tok.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    let tl = t.to_ascii_lowercase();
+                    if matches!(
+                        tl.as_str(),
+                        "auto" | "none" | "fit-content" | "min-content" | "max-content" | "full"
+                    ) || t.starts_with('$')
+                        || t.contains("var(")
+                    {
+                        continue;
+                    }
+                    // Parse leading number + unit suffix
+                    let bytes = t.as_bytes();
+                    let mut idx = 0;
+                    if idx < bytes.len() && (bytes[idx] == b'-' || bytes[idx] == b'+') {
+                        idx += 1;
+                    }
+                    let mut saw_digit = false;
+                    let mut saw_dot = false;
+                    while idx < bytes.len() {
+                        if bytes[idx].is_ascii_digit() {
+                            saw_digit = true;
+                            idx += 1;
+                        } else if bytes[idx] == b'.' && !saw_dot {
+                            saw_dot = true;
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if !saw_digit {
+                        return Err(format!(
+                            "invalid dimension '{}' (expected number with unit [{}])",
+                            t,
+                            units.join(", ")
+                        ));
+                    }
+                    let num_val: f64 = t[..idx].parse().unwrap_or(0.0);
+                    let unit = &t[idx..];
+                    if unit.is_empty() {
+                        // Unitless `0` is valid everywhere; otherwise check if unitless numbers are allowed or units empty.
+                        if num_val == 0.0 || units.is_empty() || units.iter().any(|u| u == "unitless" || u == "px" && units.contains(&"cells".to_string())) {
+                            continue;
+                        }
+                        if !units.is_empty() {
+                            return Err(format!(
+                                "dimension '{}' requires one of units [{}]",
+                                t,
+                                units.join(", ")
+                            ));
+                        }
+                    } else if !units.is_empty() && !units.iter().any(|u| u.eq_ignore_ascii_case(unit)) {
+                        return Err(format!(
+                            "unsupported unit '{}' in '{}' (allowed units: [{}])",
+                            unit,
+                            t,
+                            units.join(", ")
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            StyleValueSchema::Color => {
+                let lower = val.to_ascii_lowercase();
+                if lower.starts_with('#') {
+                    let hex = &lower[1..];
+                    if matches!(hex.len(), 3 | 4 | 6 | 8)
+                        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        return Ok(());
+                    }
+                    return Err(format!("invalid hex color '{}'", val));
+                }
+                if lower.starts_with("rgb(")
+                    || lower.starts_with("rgba(")
+                    || lower.starts_with("hsl(")
+                    || lower.starts_with("hsla(")
+                    || lower.starts_with("oklch(")
+                    || lower.starts_with("oklab(")
+                    || lower.starts_with("color-mix(")
+                    || lower.starts_with("linear-gradient(")
+                    || lower.starts_with("radial-gradient(")
+                    || lower == "transparent"
+                    || lower == "currentcolor"
+                    || lower == "none"
+                {
+                    return Ok(());
+                }
+                // Named color identifier (e.g. "red", "white", "rebeccapurple", "light_blue", "ansi-red")
+                if val
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic() || b == b'-' || b == b'_')
+                {
+                    return Ok(());
+                }
+                Err(format!("invalid color value '{}'", val))
+            }
+        }
+    }
+}
+
+/// Typed component schema shipped by an output port or pack (`.port.yuai` / `.pack.yuai` / `.port.json`).
+/// Auto-wrapped by the compiler into a module named after the port/pack (`<web::img />`, `<adwaita::HeaderBar />`, or `use web::img`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortComponentDef {
     pub name: String,
@@ -351,6 +786,15 @@ pub struct PortComponentDef {
     pub events: Vec<PortComponentEvent>,
     #[serde(default)]
     pub slots: PortComponentSlots,
+    /// Named style groups inherited by this component (resolved against the owning port/pack & base target).
+    #[serde(default)]
+    pub style_groups: Vec<String>,
+    /// Additional component-specific style properties and their value schemas.
+    #[serde(default)]
+    pub styles: BTreeMap<String, StyleValueSchema>,
+    /// Style properties explicitly omitted from inherited `style_groups`.
+    #[serde(default)]
+    pub omit_styles: Vec<String>,
 }
 
 fn default_any_ty() -> String {
@@ -368,24 +812,57 @@ pub struct WidgetDef {
     pub properties: Vec<StateDecl>,
     pub events: Vec<EventDecl>,
     pub fallback: Vec<UiNode>,
-    /// If auto-synthesized from a port manifest (e.g. `gtk4::HeaderBar`), names the owning port (`"gtk4"`).
+    /// If auto-synthesized from a port manifest (e.g. `gtk4::Box`), names the owning port (`"gtk4"`).
     #[serde(default)]
     pub provider_port: Option<String>,
+    /// If auto-synthesized from an add-on pack (e.g. `adwaita::HeaderBar`), names the owning pack (`"adwaita"`).
+    #[serde(default)]
+    pub provider_pack: Option<String>,
     /// Optional slot contract (default children + allowed named `<Slot name="..." />`).
     #[serde(default)]
     pub slots: Option<PortComponentSlots>,
     #[serde(default)]
     pub doc: Option<String>,
+    /// Resolved style groups declared on this target/pack component.
+    #[serde(default)]
+    pub style_groups: Vec<String>,
+    /// Resolved per-component allowed styles and value schemas (`None` = unconstrained / inherit flat port styles).
+    #[serde(default)]
+    pub allowed_styles: Option<BTreeMap<String, StyleValueSchema>>,
 }
 
-/// Open-ended output port manifest (`port garnet { ... }` or `.port.json`).
+/// Open-ended output target or add-on pack manifest (`port web { ... }`, `pack adwaita for gtk4 { ... }`, or `.port.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortDef {
     pub name: String,
+    /// `"target"` (base platform manifest) or `"pack"` (add-on library/framework pack layered onto a target).
+    #[serde(default = "default_port_kind")]
+    pub kind: String,
+    /// For `"pack"` manifests: the primary base target this pack extends (e.g. `"gtk4"`, `"web"`, `"garnet"`).
+    #[serde(default)]
+    pub for_target: Option<String>,
+    /// For `"pack"` manifests compatible with multiple targets (e.g. `["ios", "macos"]`).
+    #[serde(default)]
+    pub compatible_targets: Vec<String>,
     #[serde(default = "default_port_form")]
     pub form: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Yuai semantic protocols implemented by this target (e.g. `"a11y"`, `"tooltip"`, `"focus"`, `"shortcuts"`).
+    #[serde(default)]
+    pub protocols: Vec<String>,
+    /// Props valid on every component provided by this target/pack (e.g. HTML global attrs `id`, `class`, `tabindex`).
+    #[serde(default)]
+    pub global_props: Vec<PortComponentProp>,
+    /// Events valid on every component provided by this target/pack (e.g. `click`, `focus`, `blur`, `keydown`).
+    #[serde(default)]
+    pub global_events: Vec<PortComponentEvent>,
+    /// Reusable typed style value definitions (`style_type Length = dimension(px, rem, em, %)`).
+    #[serde(default)]
+    pub style_types: BTreeMap<String, StyleValueSchema>,
+    /// Reusable named style property groups (`style_group box_model { padding: Length; ... }`).
+    #[serde(default)]
+    pub style_groups: BTreeMap<String, BTreeMap<String, StyleValueSchema>>,
     #[serde(default)]
     pub primitives: BTreeSet<String>,
     #[serde(default)]
@@ -394,12 +871,91 @@ pub struct PortDef {
     pub components: Vec<PortComponentDef>,
     #[serde(default)]
     pub enums: Vec<EnumDef>,
+    /// Flat style set (retained for backward compatibility with manifests that don't declare `style_groups`).
     #[serde(default)]
     pub styles: BTreeSet<String>,
     #[serde(default)]
     pub events: BTreeSet<String>,
     #[serde(default)]
     pub normalizes: BTreeMap<String, String>,
+}
+
+impl PortDef {
+    pub fn is_pack(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("pack")
+    }
+
+    pub fn is_compatible_with(&self, target_name: &str) -> bool {
+        if !self.is_pack() {
+            return self.name.eq_ignore_ascii_case(target_name);
+        }
+        if let Some(ft) = &self.for_target {
+            if ft.eq_ignore_ascii_case(target_name) {
+                return true;
+            }
+        }
+        if !self.compatible_targets.is_empty() {
+            return self
+                .compatible_targets
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(target_name));
+        }
+        self.for_target.is_none()
+    }
+
+    /// Resolve the effective map of allowed style properties -> value schemas for a component.
+    /// Returns `None` if the component declares neither `style_groups` nor per-component `styles`
+    /// (allowing fallback to the port's flat `styles` set).
+    pub fn effective_component_styles(
+        &self,
+        comp: &PortComponentDef,
+        extra_groups: Option<&BTreeMap<String, BTreeMap<String, StyleValueSchema>>>,
+    ) -> Option<BTreeMap<String, StyleValueSchema>> {
+        if comp.style_groups.is_empty() && comp.styles.is_empty() && comp.omit_styles.is_empty() {
+            return None;
+        }
+        let mut out = BTreeMap::new();
+        for g in &comp.style_groups {
+            if let Some(props) = self.style_groups.get(g) {
+                for (k, v) in props {
+                    out.insert(k.clone(), v.clone());
+                }
+            } else if let Some(eg) = extra_groups {
+                if let Some(props) = eg.get(g) {
+                    for (k, v) in props {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        for (k, v) in &comp.styles {
+            out.insert(k.clone(), v.clone());
+        }
+        for omit in &comp.omit_styles {
+            out.remove(omit);
+        }
+        Some(out)
+    }
+
+    /// Union of all style properties known anywhere in this port/pack (flat `styles`, `style_groups`, component `styles`).
+    pub fn all_known_styles(&self) -> BTreeSet<String> {
+        let mut out = self.styles.clone();
+        for group in self.style_groups.values() {
+            for k in group.keys() {
+                out.insert(k.clone());
+            }
+        }
+        for c in &self.components {
+            for k in c.styles.keys() {
+                out.insert(k.clone());
+            }
+        }
+        out
+    }
+}
+
+fn default_port_kind() -> String {
+    "target".into()
 }
 
 fn default_port_form() -> String {
@@ -472,6 +1028,7 @@ pub struct TargetDef {
 pub enum TargetPredicate {
     Any,
     Port(String),
+    Pack(String),
     Form(String),
     Scheme(String),
     Supports(String),

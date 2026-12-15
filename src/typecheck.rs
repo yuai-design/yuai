@@ -194,6 +194,15 @@ fn check_ui_nodes(
             } => {
                 check_style_refs(bundle, comp, style_ref, extra_styles, env, errors);
                 for a in attrs {
+                    if a.name.starts_with("yuai:") && !is_yuai_protocol_attr(&a.name) {
+                        errors.push(TypeError {
+                            message: format!(
+                                "unknown Yuai protocol attribute `{}` (valid: {})",
+                                a.name,
+                                YUAI_PROTOCOL_ATTRS.join(", ")
+                            ),
+                        });
+                    }
                     check_render_chunk(bundle, Some(comp), &comp.name, &a.value, env, errors);
                 }
                 for ev in events {
@@ -323,14 +332,19 @@ fn check_ui_nodes(
                 if let Some(target_comp) = bundle.get_component(name) {
                     check_props_list("component", name, &target_comp.properties, props, errors);
                 } else if let Some(target_widget) = bundle.get_widget(name) {
-                    let kind = if target_widget.provider_port.is_some() {
+                    let kind = if target_widget.provider_pack.is_some() {
+                        "pack component"
+                    } else if target_widget.provider_port.is_some() {
                         "target component"
                     } else {
                         "widget"
                     };
                     check_props_list(kind, name, &target_widget.properties, props, errors);
-                    // Validate event bindings against declared events on target-provided components (or widgets with explicit events)
-                    if target_widget.provider_port.is_some() || !target_widget.events.is_empty() {
+                    // Validate event bindings against declared events on target/pack-provided components (or widgets with explicit events)
+                    if target_widget.provider_port.is_some()
+                        || target_widget.provider_pack.is_some()
+                        || !target_widget.events.is_empty()
+                    {
                         for ev in events {
                             match target_widget
                                 .events
@@ -1329,6 +1343,19 @@ fn check_props_list(
 ) {
     let valid_props: BTreeSet<&str> = declared.iter().map(|p| p.name.as_str()).collect();
     for (pname, _) in provided {
+        if pname.starts_with("yuai:") {
+            if !is_yuai_protocol_attr(pname) {
+                errors.push(TypeError {
+                    message: format!(
+                        "unknown Yuai protocol attribute `{}` on `<{}>` (valid: {})",
+                        pname,
+                        name,
+                        YUAI_PROTOCOL_ATTRS.join(", ")
+                    ),
+                });
+            }
+            continue;
+        }
         if !valid_props.contains(pname.as_str()) {
             errors.push(TypeError {
                 message: format!("{} `<{}>` has no property named `{}`", kind, name, pname),

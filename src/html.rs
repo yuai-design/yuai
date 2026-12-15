@@ -1,4 +1,4 @@
-use crate::ir::{Bundle, StyleProp, StyleValue, TargetDef, TargetPredicate};
+use crate::ir::{Bundle, PortDef, StyleProp, StyleValue, TargetDef, TargetPredicate};
 use crate::protocol::RenderedNode;
 use base64::Engine;
 
@@ -21,7 +21,7 @@ pub fn compile_css(bundle: &Bundle) -> String {
             css.push_str("}\n");
         }
         for rule in &theme.rules {
-            match lower_web_media(&rule.predicate, &bundle.targets) {
+            match lower_web_media(&rule.predicate, &bundle.targets, &bundle.ports) {
                 WebMedia::Never => {}
                 WebMedia::Always => {
                     css.push_str(":root {\n");
@@ -57,7 +57,7 @@ pub fn compile_css(bundle: &Bundle) -> String {
             css.push_str("}\n");
         }
         for rule in &style.rules {
-            match lower_web_media(&rule.predicate, &bundle.targets) {
+            match lower_web_media(&rule.predicate, &bundle.targets, &bundle.ports) {
                 WebMedia::Never => {}
                 WebMedia::Always => {
                     css.push('.');
@@ -162,11 +162,21 @@ enum WebMedia {
     Media(String),
 }
 
-fn lower_web_media(pred: &TargetPredicate, named: &[TargetDef]) -> WebMedia {
+fn lower_web_media(pred: &TargetPredicate, named: &[TargetDef], ports: &[PortDef]) -> WebMedia {
     match pred {
         TargetPredicate::Any => WebMedia::Always,
         TargetPredicate::Port(p) => {
             if p.eq_ignore_ascii_case("web") {
+                WebMedia::Always
+            } else {
+                WebMedia::Never
+            }
+        }
+        TargetPredicate::Pack(p) => {
+            if ports
+                .iter()
+                .any(|d| d.name.eq_ignore_ascii_case(p) && d.is_compatible_with("web"))
+            {
                 WebMedia::Always
             } else {
                 WebMedia::Never
@@ -193,17 +203,23 @@ fn lower_web_media(pred: &TargetPredicate, named: &[TargetDef]) -> WebMedia {
         TargetPredicate::Named(name) => named
             .iter()
             .find(|t| t.name == *name)
-            .map(|t| lower_web_media(&t.predicate, named))
+            .map(|t| lower_web_media(&t.predicate, named, ports))
             .unwrap_or(WebMedia::Never),
         TargetPredicate::Not(_) => WebMedia::Never,
-        TargetPredicate::And(a, b) => match (lower_web_media(a, named), lower_web_media(b, named)) {
+        TargetPredicate::And(a, b) => match (
+            lower_web_media(a, named, ports),
+            lower_web_media(b, named, ports),
+        ) {
             (WebMedia::Never, _) | (_, WebMedia::Never) => WebMedia::Never,
             (WebMedia::Always, x) | (x, WebMedia::Always) => x,
             (WebMedia::Media(ma), WebMedia::Media(mb)) => {
                 WebMedia::Media(format!("{} and {}", ma, mb))
             }
         },
-        TargetPredicate::Or(a, b) => match (lower_web_media(a, named), lower_web_media(b, named)) {
+        TargetPredicate::Or(a, b) => match (
+            lower_web_media(a, named, ports),
+            lower_web_media(b, named, ports),
+        ) {
             (WebMedia::Always, _) | (_, WebMedia::Always) => WebMedia::Always,
             (WebMedia::Never, x) | (x, WebMedia::Never) => x,
             (WebMedia::Media(ma), WebMedia::Media(mb)) => {
@@ -217,8 +233,11 @@ fn lower_web_media(pred: &TargetPredicate, named: &[TargetDef]) -> WebMedia {
     }
 }
 
-/// Map portable UI primitives to semantic HTML tags (+ optional default class/style).
+/// Map portable UI primitives and direct `web::*` components to semantic HTML tags (+ optional default class/style).
 fn map_tag(tag: &str) -> (&str, Option<&'static str>) {
+    if let Some(native_html) = tag.strip_prefix("web::") {
+        return (native_html, None);
+    }
     match tag {
         "Box" => ("div", None),
         "Column" => ("div", Some("display: flex; flex-direction: column")),
@@ -419,16 +438,26 @@ fn render_node_html(node: &RenderedNode, out: &mut String) {
             }
 
             for (k, v) in attrs {
-                if k == "class" || k == "style" || (tag == "Layer" && (k == "x" || k == "y")) {
+                if k == "class"
+                    || k == "style"
+                    || k == "yuai:key"
+                    || (tag == "Layer" && (k == "x" || k == "y"))
+                {
                     continue;
                 }
-                // Lower Yuai first-class accessibility & tooltip semantics to standard HTML/ARIA attributes
+                // Lower Yuai first-class semantic protocol (`yuai:*`) & legacy a11y attributes to standard HTML/ARIA
                 let html_attr = match k.as_str() {
-                    "a11y-role" => "role",
-                    "a11y-label" => "aria-label",
-                    "a11y-hint" => "aria-description",
-                    "a11y-live" => "aria-live",
-                    "tooltip" => "title",
+                    "yuai:role" | "a11y-role" => "role",
+                    "yuai:label" | "a11y-label" => "aria-label",
+                    "yuai:hint" | "a11y-hint" => "aria-description",
+                    "yuai:live" | "a11y-live" => "aria-live",
+                    "yuai:expanded" => "aria-expanded",
+                    "yuai:selected" => "aria-selected",
+                    "yuai:disabled" => "aria-disabled",
+                    "yuai:test-id" => "data-testid",
+                    "yuai:tooltip" | "tooltip" => "title",
+                    "yuai:autofocus" => "autofocus",
+                    "yuai:focus-trap" => "data-yuai-focus-trap",
                     "tooltip-title" => "data-tooltip-title",
                     other => other,
                 };

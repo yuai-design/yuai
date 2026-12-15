@@ -12,6 +12,9 @@ pub struct Target {
     pub width: u32,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Active add-on library/UI framework packs attached to this target (e.g. `["adwaita"]`, `["shoelace", "chartjs"]`).
+    #[serde(default)]
+    pub packs: Vec<String>,
 }
 
 impl Default for Target {
@@ -28,6 +31,7 @@ impl Target {
             scheme: "light".into(),
             width: 1280,
             capabilities: vec!["hover".into(), "pointer".into(), "rich_layout".into()],
+            packs: Vec::new(),
         }
     }
 
@@ -38,6 +42,7 @@ impl Target {
             scheme: "dark".into(),
             width: 80,
             capabilities: vec!["keyboard".into(), "text_only".into()],
+            packs: Vec::new(),
         }
     }
 
@@ -48,6 +53,7 @@ impl Target {
             scheme: "light".into(),
             width: 393,
             capabilities: vec!["touch".into(), "safe_area".into(), "rich_layout".into()],
+            packs: Vec::new(),
         }
     }
 
@@ -58,6 +64,7 @@ impl Target {
             scheme: "light".into(),
             width: 1200,
             capabilities: vec!["hover".into(), "pointer".into(), "rich_layout".into()],
+            packs: Vec::new(),
         }
     }
 
@@ -65,6 +72,7 @@ impl Target {
         match pred {
             TargetPredicate::Any => true,
             TargetPredicate::Port(p) => self.port.eq_ignore_ascii_case(p),
+            TargetPredicate::Pack(p) => self.packs.iter().any(|k| k.eq_ignore_ascii_case(p)),
             TargetPredicate::Form(f) => self.form.eq_ignore_ascii_case(f),
             TargetPredicate::Scheme(s) => self.scheme.eq_ignore_ascii_case(s),
             TargetPredicate::Supports(cap) => self

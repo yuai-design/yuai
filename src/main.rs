@@ -33,7 +33,21 @@ enum Commands {
         #[arg(short = 'p', long = "port-manifest")]
         port_manifests: Vec<PathBuf>,
     },
-    /// Inspect a compiled .ybc bytecode bundle
+    /// Export any `.yuai` file (app, module, `.port.yuai`, or `.pack.yuai`) or `.ybc` bundle to JSON
+    ToJson {
+        /// Path to `.yuai` source file or `.ybc` bundle
+        input: PathBuf,
+        /// Optional output file (defaults to stdout)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// External port/pack manifest files (`.port.yuai`, `.pack.yuai`, `.port.json`)
+        #[arg(short = 'p', long = "port-manifest")]
+        port_manifests: Vec<PathBuf>,
+        /// Emit only the first `PortDef` object instead of the full `Bundle` JSON
+        #[arg(long)]
+        port_only: bool,
+    },
+    /// Inspect a compiled .ybc or .json bundle
     Inspect {
         /// Path to .ybc bundle
         bundle: PathBuf,
@@ -203,10 +217,78 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  manifest: {}", manifest_path.display());
         }
 
+        Commands::ToJson {
+            input,
+            out,
+            port_manifests,
+            port_only,
+        } => {
+            let mut bundle = if input.extension().and_then(|s| s.to_str()) == Some("ybc") {
+                Bundle::from_bytes(&fs::read(&input)?)?
+            } else if input.extension().and_then(|s| s.to_str()) == Some("json") {
+                Bundle::from_json(&fs::read_to_string(&input)?)?
+            } else {
+                let extra_ports = ports::load_port_manifests(&port_manifests)?;
+                let raw = fs::read_to_string(&input)?;
+                // Prefer single-file compilation so sibling `.port.yuai`/`.pack.yuai` files
+                // in the same directory do not cross-contaminate each other's JSON output.
+                let mut b = match yuai::compile_with_ports(&raw, &extra_ports) {
+                    Ok(single) => single,
+                    Err(_) => compile_file_with_ports(&input, &extra_ports)?,
+                };
+                // Strip external reference ports passed via `-p` that were not declared by this file
+                if !extra_ports.is_empty() {
+                    let external_names: std::collections::BTreeSet<String> = extra_ports
+                        .iter()
+                        .map(|p| p.name.to_ascii_lowercase())
+                        .collect();
+                    let kept_ports: Vec<_> = b
+                        .ports
+                        .iter()
+                        .filter(|p| !external_names.contains(&p.name.to_ascii_lowercase()))
+                        .cloned()
+                        .collect();
+                    if !kept_ports.is_empty() {
+                        b.ports = kept_ports;
+                        b.widgets.retain(|w| {
+                            let owner = w
+                                .provider_pack
+                                .as_deref()
+                                .or(w.provider_port.as_deref());
+                            owner
+                                .map(|o| !external_names.contains(&o.to_ascii_lowercase()))
+                                .unwrap_or(true)
+                        });
+                    }
+                }
+                b
+            };
+            let _ = &mut bundle;
+            let json = if port_only {
+                let p = bundle
+                    .ports
+                    .first()
+                    .ok_or("no `port` or `pack` declaration found in input")?;
+                serde_json::to_string_pretty(p)?
+            } else {
+                bundle.to_json_pretty()?
+            };
+            if let Some(path) = out {
+                fs::write(&path, &json)?;
+                println!("Wrote JSON -> {} ({} bytes)", path.display(), json.len());
+            } else {
+                println!("{}", json);
+            }
+        }
+
         Commands::Inspect { bundle: path } => {
-            let bytes = fs::read(&path)?;
-            let bundle = Bundle::from_bytes(&bytes)?;
-            println!("Bundle: {} ({} bytes)", path.display(), bytes.len());
+            let bundle = if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                Bundle::from_json(&fs::read_to_string(&path)?)?
+            } else {
+                let bytes = fs::read(&path)?;
+                Bundle::from_bytes(&bytes)?
+            };
+            println!("Bundle: {}", path.display());
             println!("{}", serde_json::to_string_pretty(&bundle.manifest_json())?);
         }
 

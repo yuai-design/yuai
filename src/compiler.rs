@@ -26,12 +26,24 @@ pub fn compile(source: &str) -> Result<Bundle, CompileError> {
     compile_with_ports(source, &[])
 }
 
-/// Compile a `.yuai` source string with external `.port.json` manifests auto-wrapped into modules
-/// named after each port (e.g. `use gtk4::HeaderBar` or `<gtk4::HeaderBar />`).
+/// Compile a `.yuai` source string with external `.port.yuai` / `.port.json` manifests auto-wrapped into modules
+/// named after each port/pack (e.g. `use web::img` or `<web::img />`, `use adwaita::HeaderBar`).
 pub fn compile_with_ports(source: &str, extra_ports: &[PortDef]) -> Result<Bundle, CompileError> {
+    compile_with_options(source, extra_ports, &[], None)
+}
+
+/// Compile a `.yuai` source string with external manifests, optional precompiled manifest bundles
+/// (e.g. `module std` adapters shipped inside `.port.yuai` files), and optional active target filtering
+/// (which prunes inactive `when target` arms so unloaded platform manifests are not required).
+pub fn compile_with_options(
+    source: &str,
+    extra_ports: &[PortDef],
+    manifest_bundles: &[Bundle],
+    active_targets: Option<&[crate::protocol::Target]>,
+) -> Result<Bundle, CompileError> {
     let mut parser = Parser::new(source);
     let parsed_mods = parser.parse_module_items("")?;
-    compile_parsed_modules(parsed_mods, Some(0), extra_ports)
+    compile_parsed_modules(parsed_mods, Some(0), extra_ports, manifest_bundles, active_targets)
 }
 
 #[derive(Debug, Clone)]
@@ -68,8 +80,18 @@ pub fn compile_file(path: &Path) -> Result<Bundle, CompileError> {
     compile_file_with_ports(path, &[])
 }
 
-/// Compile a `.yuai` project with explicit `.port.json` manifests plus any discovered in `yuai.toml`.
+/// Compile a `.yuai` project with explicit manifests plus any discovered in `yuai.toml`.
 pub fn compile_file_with_ports(path: &Path, extra_ports: &[PortDef]) -> Result<Bundle, CompileError> {
+    compile_file_with_options(path, extra_ports, &[], None)
+}
+
+/// Compile a `.yuai` project with explicit manifests, manifest bundles (`module std`), and optional active targets.
+pub fn compile_file_with_options(
+    path: &Path,
+    extra_ports: &[PortDef],
+    manifest_bundles: &[Bundle],
+    active_targets: Option<&[crate::protocol::Target]>,
+) -> Result<Bundle, CompileError> {
     let root_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let entry_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
@@ -97,9 +119,9 @@ pub fn compile_file_with_ports(path: &Path, extra_ports: &[PortDef]) -> Result<B
         all_mods.extend(mods);
     }
 
+    let discovered = crate::ports::discover_project_config(path);
     let mut combined_ports: Vec<PortDef> = extra_ports.to_vec();
-    let discovered = crate::ports::discover_project_config(path).ports;
-    for dp in discovered {
+    for dp in discovered.ports {
         if !combined_ports
             .iter()
             .any(|p| p.name.eq_ignore_ascii_case(&dp.name))
@@ -107,49 +129,186 @@ pub fn compile_file_with_ports(path: &Path, extra_ports: &[PortDef]) -> Result<B
             combined_ports.push(dp);
         }
     }
+    let mut combined_bundles: Vec<Bundle> = manifest_bundles.to_vec();
+    combined_bundles.extend(discovered.manifest_bundles);
 
-    compile_parsed_modules(all_mods, entry_mod_idx, &combined_ports)
+    compile_parsed_modules(
+        all_mods,
+        entry_mod_idx,
+        &combined_ports,
+        &combined_bundles,
+        active_targets,
+    )
 }
 
-fn synthesize_port_widget(port_name: &str, comp: &PortComponentDef) -> WidgetDef {
-    let properties = comp
-        .properties
-        .iter()
-        .map(|p| {
-            let default = if let Some(val) = &p.default {
-                Some(Chunk {
-                    ops: vec![Op::PushConst(val.clone())],
-                })
-            } else if !p.required {
-                Some(Chunk {
-                    ops: vec![Op::PushConst(Value::Null)],
-                })
-            } else {
-                None
-            };
-            StateDecl {
-                name: p.name.clone(),
-                ty: p.ty.clone(),
-                default,
-            }
-        })
-        .collect();
-    let events = comp
-        .events
-        .iter()
-        .map(|e| EventDecl {
+fn synthesize_port_widget(
+    port: &PortDef,
+    comp: &PortComponentDef,
+    all_ports: &[PortDef],
+) -> WidgetDef {
+    let base_port = if port.is_pack() {
+        port.for_target
+            .as_deref()
+            .and_then(|ft| all_ports.iter().find(|p| p.name.eq_ignore_ascii_case(ft)))
+    } else {
+        None
+    };
+
+    let mut seen_props = BTreeSet::new();
+    let mut properties = Vec::new();
+    let mut push_prop = |p: &PortComponentProp| {
+        if !seen_props.insert(p.name.clone()) {
+            return;
+        }
+        let default = if let Some(val) = &p.default {
+            Some(Chunk {
+                ops: vec![Op::PushConst(val.clone())],
+            })
+        } else if !p.required {
+            Some(Chunk {
+                ops: vec![Op::PushConst(Value::Null)],
+            })
+        } else {
+            None
+        };
+        properties.push(StateDecl {
+            name: p.name.clone(),
+            ty: p.ty.clone(),
+            default,
+        });
+    };
+    for p in &comp.properties {
+        push_prop(p);
+    }
+    for p in &port.global_props {
+        push_prop(p);
+    }
+    if let Some(bp) = base_port {
+        for p in &bp.global_props {
+            push_prop(p);
+        }
+    }
+
+    let mut seen_events = BTreeSet::new();
+    let mut events = Vec::new();
+    let mut push_event = |e: &PortComponentEvent| {
+        if !seen_events.insert(e.name.clone()) {
+            return;
+        }
+        events.push(EventDecl {
             name: e.name.clone(),
             params: e.params.clone(),
-        })
-        .collect();
+        });
+    };
+    for e in &comp.events {
+        push_event(e);
+    }
+    for e in &port.global_events {
+        push_event(e);
+    }
+    if let Some(bp) = base_port {
+        for e in &bp.global_events {
+            push_event(e);
+        }
+    }
+
+    let allowed_styles = port.effective_component_styles(comp, base_port.map(|bp| &bp.style_groups));
+    let (provider_port, provider_pack) = if port.is_pack() {
+        (
+            port.for_target
+                .clone()
+                .or_else(|| port.compatible_targets.first().cloned()),
+            Some(port.name.clone()),
+        )
+    } else {
+        (Some(port.name.clone()), None)
+    };
+
     WidgetDef {
-        name: format!("{}::{}", port_name, comp.name),
+        name: format!("{}::{}", port.name, comp.name),
         properties,
         events,
         fallback: Vec::new(),
-        provider_port: Some(port_name.to_string()),
+        provider_port,
+        provider_pack,
         slots: Some(comp.slots.clone()),
         doc: comp.doc.clone(),
+        style_groups: comp.style_groups.clone(),
+        allowed_styles,
+    }
+}
+
+fn pred_can_match_any_active(
+    pred: &TargetPredicate,
+    active_targets: &[crate::protocol::Target],
+    named: &[TargetDef],
+) -> bool {
+    active_targets.iter().any(|t| match pred {
+        TargetPredicate::Port(p) => t.port.eq_ignore_ascii_case(p),
+        TargetPredicate::Pack(p) => t.packs.iter().any(|k| k.eq_ignore_ascii_case(p)),
+        TargetPredicate::Named(name) => named
+            .iter()
+            .find(|td| td.name == *name)
+            .map(|td| pred_can_match_any_active(&td.predicate, std::slice::from_ref(t), named))
+            .unwrap_or(true),
+        TargetPredicate::And(a, b) => {
+            pred_can_match_any_active(a, std::slice::from_ref(t), named)
+                && pred_can_match_any_active(b, std::slice::from_ref(t), named)
+        }
+        TargetPredicate::Or(a, b) => {
+            pred_can_match_any_active(a, std::slice::from_ref(t), named)
+                || pred_can_match_any_active(b, std::slice::from_ref(t), named)
+        }
+        TargetPredicate::Not(inner) => match inner.as_ref() {
+            TargetPredicate::Port(p) => !t.port.eq_ignore_ascii_case(p),
+            TargetPredicate::Pack(p) => !t.packs.iter().any(|k| k.eq_ignore_ascii_case(p)),
+            _ => true,
+        },
+        // Width/form/scheme/supports/Any may vary dynamically at runtime on any active target
+        _ => true,
+    })
+}
+
+fn prune_inactive_target_arms(
+    nodes: &mut Vec<UiNode>,
+    active_targets: &[crate::protocol::Target],
+    named: &[TargetDef],
+) {
+    for node in nodes.iter_mut() {
+        match node {
+            UiNode::WhenTarget { arms } => {
+                let mut kept = Vec::new();
+                for (pred, mut body) in std::mem::take(arms) {
+                    if pred_can_match_any_active(&pred, active_targets, named) {
+                        prune_inactive_target_arms(&mut body, active_targets, named);
+                        kept.push((pred, body));
+                    }
+                }
+                *arms = kept;
+            }
+            UiNode::Element { children, .. }
+            | UiNode::ComponentRef { children, .. }
+            | UiNode::SlotFill { children, .. } => {
+                prune_inactive_target_arms(children, active_targets, named);
+            }
+            UiNode::WhenValue { arms, .. } => {
+                for (_, body) in arms {
+                    prune_inactive_target_arms(body, active_targets, named);
+                }
+            }
+            UiNode::Let { body, .. } | UiNode::For { body, .. } => {
+                prune_inactive_target_arms(body, active_targets, named);
+            }
+            UiNode::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                prune_inactive_target_arms(then_branch, active_targets, named);
+                prune_inactive_target_arms(else_branch, active_targets, named);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -157,14 +316,26 @@ fn compile_parsed_modules(
     parsed_mods: Vec<ParsedModule>,
     entry_mod_idx: Option<usize>,
     extra_ports: &[PortDef],
+    manifest_bundles: &[Bundle],
+    active_targets: Option<&[crate::protocol::Target]>,
 ) -> Result<Bundle, CompileError> {
     let mut global_symbols: BTreeSet<String> = BTreeSet::new();
+    let mut component_symbols: BTreeSet<String> = BTreeSet::new();
     let mut ns_members: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
 
-    // Auto-module-wrap every target-provided component & enum under a module named after its port
-    // (both from inline `port foo { ... }` blocks and external `.port.json` manifests).
+    // Auto-module-wrap every target/pack-provided component & enum under a module named after its port/pack
     let mut all_ports_for_symbols: Vec<PortDef> = extra_ports.to_vec();
+    for mb in manifest_bundles {
+        for p in &mb.ports {
+            if !all_ports_for_symbols
+                .iter()
+                .any(|ep| ep.name.eq_ignore_ascii_case(&p.name))
+            {
+                all_ports_for_symbols.push(p.clone());
+            }
+        }
+    }
     for pm in &parsed_mods {
         for p in &pm.ports {
             if let Some(existing) = all_ports_for_symbols
@@ -180,12 +351,55 @@ fn compile_parsed_modules(
     for port in &all_ports_for_symbols {
         let ns = port.name.clone();
         for comp in &port.components {
-            global_symbols.insert(format!("{}::{}", ns, comp.name));
+            let q = format!("{}::{}", ns, comp.name);
+            global_symbols.insert(q.clone());
+            component_symbols.insert(q);
             ns_members.entry(ns.clone()).or_default().push(comp.name.clone());
         }
         for en in &port.enums {
             global_symbols.insert(format!("{}::{}", ns, en.name));
             ns_members.entry(ns.clone()).or_default().push(en.name.clone());
+        }
+    }
+
+    // Register components/styles/enums/functions from loaded manifest bundles (e.g. `module std` inside `.port.yuai`)
+    for mb in manifest_bundles {
+        for c in &mb.components {
+            global_symbols.insert(c.name.clone());
+            component_symbols.insert(c.name.clone());
+            if let Some((ns, short)) = c.name.rsplit_once("::") {
+                let members = ns_members.entry(ns.to_string()).or_default();
+                if !members.iter().any(|m| m == short) {
+                    members.push(short.to_string());
+                }
+            }
+        }
+        for e in &mb.enums {
+            global_symbols.insert(e.name.clone());
+            if let Some((ns, short)) = e.name.rsplit_once("::") {
+                let members = ns_members.entry(ns.to_string()).or_default();
+                if !members.iter().any(|m| m == short) {
+                    members.push(short.to_string());
+                }
+            }
+        }
+        for st in &mb.styles {
+            global_symbols.insert(st.name.clone());
+            if let Some((ns, short)) = st.name.rsplit_once("::") {
+                let members = ns_members.entry(ns.to_string()).or_default();
+                if !members.iter().any(|m| m == short) {
+                    members.push(short.to_string());
+                }
+            }
+        }
+        for f in &mb.functions {
+            global_symbols.insert(f.name.clone());
+            if let Some((ns, short)) = f.name.rsplit_once("::") {
+                let members = ns_members.entry(ns.to_string()).or_default();
+                if !members.iter().any(|m| m == short) {
+                    members.push(short.to_string());
+                }
+            }
         }
     }
 
@@ -222,7 +436,9 @@ fn compile_parsed_modules(
             ns_members.entry(pm.namespace.clone()).or_default().push(f.name.clone());
         }
         for w in &pm.widgets {
-            global_symbols.insert(qualify(&w.name));
+            let q = qualify(&w.name);
+            global_symbols.insert(q.clone());
+            component_symbols.insert(q);
             ns_members.entry(pm.namespace.clone()).or_default().push(w.name.clone());
         }
         for p in &pm.ports {
@@ -234,7 +450,9 @@ fn compile_parsed_modules(
             ns_members.entry(pm.namespace.clone()).or_default().push(s.name.clone());
         }
         for c in &pm.components {
-            global_symbols.insert(qualify(&c.name));
+            let q = qualify(&c.name);
+            global_symbols.insert(q.clone());
+            component_symbols.insert(q);
             ns_members.entry(pm.namespace.clone()).or_default().push(c.name.clone());
         }
     }
@@ -382,7 +600,10 @@ fn compile_parsed_modules(
         }
         for mut w in pm.widgets {
             w.name = qualify_own(&w.name);
-            resolve_ui_scopes(&mut w.fallback, &scope);
+            if let Some(at) = active_targets {
+                prune_inactive_target_arms(&mut w.fallback, at, &merged_targets);
+            }
+            resolve_ui_scopes(&mut w.fallback, &scope, &component_symbols);
             merged_widgets.push(w);
         }
         for p in pm.ports {
@@ -412,7 +633,10 @@ fn compile_parsed_modules(
             for f in &mut c.functions {
                 resolve_chunk_scopes(&mut f.body, &scope);
             }
-            resolve_ui_scopes(&mut c.render, &scope);
+            if let Some(at) = active_targets {
+                prune_inactive_target_arms(&mut c.render, at, &merged_targets);
+            }
+            resolve_ui_scopes(&mut c.render, &scope, &component_symbols);
             merged_components.push(c);
         }
         for mut t in pm.tests {
@@ -433,6 +657,72 @@ fn compile_parsed_modules(
         }
     }
 
+    // Merge `module std` (and other module components) shipped inside loaded `.port.yuai` / `.port.json` bundles.
+    // When multiple targets define the same component (e.g. `std::Image`), auto-merge into a `WhenTarget` dispatch!
+    if !manifest_bundles.is_empty() {
+        let mut per_comp_arms: std::collections::BTreeMap<
+            String,
+            (ComponentDef, Vec<(TargetPredicate, Vec<UiNode>)>),
+        > = std::collections::BTreeMap::new();
+        for mb in manifest_bundles {
+            let owner_pred = mb.ports.first().map(|p| {
+                if p.is_pack() {
+                    TargetPredicate::Pack(p.name.clone())
+                } else {
+                    TargetPredicate::Port(p.name.clone())
+                }
+            });
+            for st in &mb.styles {
+                if !merged_styles.iter().any(|s| s.name == st.name) {
+                    merged_styles.push(st.clone());
+                }
+            }
+            for en in &mb.enums {
+                if !merged_enums.iter().any(|e| e.name == en.name) {
+                    merged_enums.push(en.clone());
+                }
+            }
+            for f in &mb.functions {
+                if !merged_functions.iter().any(|ef| ef.name == f.name) {
+                    merged_functions.push(f.clone());
+                }
+            }
+            for c in &mb.components {
+                if merged_components.iter().any(|mc| mc.name == c.name) {
+                    continue;
+                }
+                let pred = owner_pred.clone().unwrap_or(TargetPredicate::Any);
+                let entry = per_comp_arms
+                    .entry(c.name.clone())
+                    .or_insert_with(|| (c.clone(), Vec::new()));
+                // Merge any component-local styles from each target's adapter
+                for st in &c.styles {
+                    if !entry.0.styles.iter().any(|s| s.name == st.name) {
+                        entry.0.styles.push(st.clone());
+                    }
+                }
+                entry.1.push((pred, c.render.clone()));
+            }
+        }
+        for (_, (mut comp, arms)) in per_comp_arms {
+            if arms.len() > 1 {
+                comp.render = vec![UiNode::WhenTarget { arms }];
+            } else if let Some((pred, body)) = arms.into_iter().next() {
+                if pred != TargetPredicate::Any {
+                    comp.render = vec![UiNode::WhenTarget {
+                        arms: vec![(pred, body)],
+                    }];
+                } else {
+                    comp.render = body;
+                }
+            }
+            if let Some(at) = active_targets {
+                prune_inactive_target_arms(&mut comp.render, at, &merged_targets);
+            }
+            merged_components.push(comp);
+        }
+    }
+
     if entry_name.is_empty() {
         entry_name = merged_components
             .iter()
@@ -442,10 +732,10 @@ fn compile_parsed_modules(
             .unwrap_or_default();
     }
 
-    // Materialize auto-module-wrapped target-provided components & enums into the bundle
+    // Materialize auto-module-wrapped target/pack-provided components & enums into the bundle
     for port in &all_ports_for_symbols {
         for comp in &port.components {
-            let synth = synthesize_port_widget(&port.name, comp);
+            let synth = synthesize_port_widget(port, comp, &all_ports_for_symbols);
             if !merged_widgets.iter().any(|w| w.name == synth.name) {
                 merged_widgets.push(synth);
             }
@@ -883,18 +1173,93 @@ fn resolve_chunk_scopes(chunk: &mut Chunk, scope: &std::collections::BTreeMap<St
     }
 }
 
-fn resolve_ui_scopes(nodes: &mut [UiNode], scope: &std::collections::BTreeMap<String, String>) {
+fn resolve_ui_scopes(
+    nodes: &mut [UiNode],
+    scope: &std::collections::BTreeMap<String, String>,
+    component_symbols: &BTreeSet<String>,
+) {
     for node in nodes {
         match node {
             UiNode::TextExpr(chunk) => resolve_chunk_scopes(chunk, scope),
             UiNode::Element {
+                tag,
                 style_ref,
                 extra_styles,
                 attrs,
                 events,
                 children,
-                ..
             } => {
+                // Check if a lowercase/qualified tag resolves to a target/pack/module component:
+                // 1) `<web::img::cover />` parsed as tag="web", style_ref=Some("img"), extra_styles=["cover"]
+                // 2) `<web::div::card>...</web::div>` parsed as tag="web::div", style_ref=Some("card")
+                // 3) `use web::img; <img::cover />` parsed as tag="img", style_ref=Some("cover")
+                let mut promoted_name: Option<String> = None;
+                let mut consumed_first_style = false;
+
+                if component_symbols.contains(tag.as_str()) {
+                    promoted_name = Some(tag.clone());
+                } else if let Some(sref) = style_ref.as_ref() {
+                    if sref.args.is_empty() {
+                        let candidate = format!("{}::{}", tag, sref.name);
+                        if component_symbols.contains(&candidate) {
+                            promoted_name = Some(candidate);
+                            consumed_first_style = true;
+                        }
+                    }
+                }
+                if promoted_name.is_none() && !tag.contains("::") {
+                    if let Some(resolved) = scope.get(tag.as_str()) {
+                        if component_symbols.contains(resolved.as_str()) {
+                            promoted_name = Some(resolved.clone());
+                        }
+                    }
+                }
+
+                if let Some(comp_name) = promoted_name {
+                    let (mut new_style_ref, mut new_extra_styles) = if consumed_first_style {
+                        let mut ex = std::mem::take(extra_styles);
+                        let first = if !ex.is_empty() {
+                            Some(ex.remove(0))
+                        } else {
+                            None
+                        };
+                        (first, ex)
+                    } else {
+                        (style_ref.take(), std::mem::take(extra_styles))
+                    };
+                    for sref in new_style_ref.iter_mut().chain(new_extra_styles.iter_mut()) {
+                        if let Some(resolved) = scope.get(sref.name.as_str()) {
+                            sref.name = resolved.clone();
+                        }
+                        for arg in &mut sref.args {
+                            resolve_chunk_scopes(arg, scope);
+                        }
+                    }
+                    let mut props: Vec<(String, Chunk)> = std::mem::take(attrs)
+                        .into_iter()
+                        .map(|mut a| {
+                            resolve_chunk_scopes(&mut a.value, scope);
+                            (a.name, a.value)
+                        })
+                        .collect();
+                    let mut evs = std::mem::take(events);
+                    for ev in &mut evs {
+                        resolve_chunk_scopes(&mut ev.handler, scope);
+                    }
+                    let mut kids = std::mem::take(children);
+                    resolve_ui_scopes(&mut kids, scope, component_symbols);
+                    let _ = &mut props;
+                    *node = UiNode::ComponentRef {
+                        name: comp_name,
+                        style_ref: new_style_ref,
+                        extra_styles: new_extra_styles,
+                        props,
+                        events: evs,
+                        children: kids,
+                    };
+                    continue;
+                }
+
                 for sref in style_ref.iter_mut().chain(extra_styles.iter_mut()) {
                     if let Some(resolved) = scope.get(sref.name.as_str()) {
                         sref.name = resolved.clone();
@@ -909,22 +1274,22 @@ fn resolve_ui_scopes(nodes: &mut [UiNode], scope: &std::collections::BTreeMap<St
                 for ev in events {
                     resolve_chunk_scopes(&mut ev.handler, scope);
                 }
-                resolve_ui_scopes(children, scope);
+                resolve_ui_scopes(children, scope, component_symbols);
             }
             UiNode::WhenValue { expr, arms } => {
                 resolve_chunk_scopes(expr, scope);
                 for (_, body) in arms {
-                    resolve_ui_scopes(body, scope);
+                    resolve_ui_scopes(body, scope, component_symbols);
                 }
             }
             UiNode::WhenTarget { arms } => {
                 for (_, body) in arms {
-                    resolve_ui_scopes(body, scope);
+                    resolve_ui_scopes(body, scope, component_symbols);
                 }
             }
             UiNode::Let { value, body, .. } => {
                 resolve_chunk_scopes(value, scope);
-                resolve_ui_scopes(body, scope);
+                resolve_ui_scopes(body, scope, component_symbols);
             }
             UiNode::For {
                 list_expr,
@@ -936,7 +1301,7 @@ fn resolve_ui_scopes(nodes: &mut [UiNode], scope: &std::collections::BTreeMap<St
                 if let Some(k) = key_expr {
                     resolve_chunk_scopes(k, scope);
                 }
-                resolve_ui_scopes(body, scope);
+                resolve_ui_scopes(body, scope, component_symbols);
             }
             UiNode::If {
                 cond,
@@ -944,8 +1309,8 @@ fn resolve_ui_scopes(nodes: &mut [UiNode], scope: &std::collections::BTreeMap<St
                 else_branch,
             } => {
                 resolve_chunk_scopes(cond, scope);
-                resolve_ui_scopes(then_branch, scope);
-                resolve_ui_scopes(else_branch, scope);
+                resolve_ui_scopes(then_branch, scope, component_symbols);
+                resolve_ui_scopes(else_branch, scope, component_symbols);
             }
             UiNode::ComponentRef {
                 name,
@@ -970,14 +1335,14 @@ fn resolve_ui_scopes(nodes: &mut [UiNode], scope: &std::collections::BTreeMap<St
                 for ev in events {
                     resolve_chunk_scopes(&mut ev.handler, scope);
                 }
-                resolve_ui_scopes(children, scope);
+                resolve_ui_scopes(children, scope, component_symbols);
             }
             UiNode::HostListener { events } => {
                 for ev in events {
                     resolve_chunk_scopes(&mut ev.handler, scope);
                 }
             }
-            UiNode::SlotFill { children, .. } => resolve_ui_scopes(children, scope),
+            UiNode::SlotFill { children, .. } => resolve_ui_scopes(children, scope, component_symbols),
             _ => {}
         }
     }
@@ -1194,7 +1559,8 @@ impl<'a> Parser<'a> {
                 "store" => stores.push(self.parse_store_def()?),
                 "fun" => functions.push(self.parse_fun_def()?),
                 "widget" => widgets.push(self.parse_widget_def()?),
-                "port" => ports.push(self.parse_port_def()?),
+                "port" => ports.push(self.parse_port_def(false)?),
+                "pack" => ports.push(self.parse_port_def(true)?),
                 "source" => sources.push(self.parse_source()?),
                 "component" => components.push(self.parse_component()?),
                 "test" => tests.push(self.parse_test_def()?),
@@ -1612,16 +1978,42 @@ impl<'a> Parser<'a> {
             events,
             fallback,
             provider_port: None,
+            provider_pack: None,
             slots: None,
             doc: None,
+            style_groups: Vec::new(),
+            allowed_styles: None,
         })
     }
 
-    fn parse_port_def(&mut self) -> Result<PortDef, CompileError> {
+    fn parse_port_def(&mut self, is_pack: bool) -> Result<PortDef, CompileError> {
         let name = self.parse_ident()?;
+        let mut for_target = None;
+        let mut compatible_targets = Vec::new();
+        if is_pack && self.consume_word("for") {
+            self.skip_ws();
+            if self.consume_str("[") {
+                loop {
+                    self.skip_ws();
+                    if self.consume_str("]") {
+                        break;
+                    }
+                    compatible_targets.push(self.parse_ident()?);
+                    let _ = self.consume_str(",");
+                }
+                for_target = compatible_targets.first().cloned();
+            } else {
+                let t = self.parse_ident()?;
+                compatible_targets.push(t.clone());
+                for_target = Some(t);
+            }
+        }
         self.expect_str("{")?;
         let mut port = PortDef {
             name,
+            kind: if is_pack { "pack".into() } else { "target".into() },
+            for_target,
+            compatible_targets,
             form: "desktop".into(),
             ..Default::default()
         };
@@ -1649,6 +2041,80 @@ impl<'a> Parser<'a> {
                         let _ = self.consume_str(",");
                     }
                     let _ = self.consume_str(";");
+                }
+                "protocols" => {
+                    self.expect_str(":")?;
+                    self.expect_str("[")?;
+                    loop {
+                        self.skip_ws();
+                        if self.consume_str("]") {
+                            break;
+                        }
+                        port.protocols.push(self.parse_ident()?);
+                        let _ = self.consume_str(",");
+                    }
+                    let _ = self.consume_str(";");
+                }
+                "global" => {
+                    let sub = self.parse_ident()?;
+                    match sub.as_str() {
+                        "property" => {
+                            let decl = self.parse_state_decl()?;
+                            let default_val = decl.default.as_ref().and_then(|ch| {
+                                if let Some(Op::PushConst(v)) = ch.ops.first() {
+                                    Some(v.clone())
+                                } else {
+                                    None
+                                }
+                            });
+                            port.global_props.push(PortComponentProp {
+                                name: decl.name,
+                                ty: decl.ty,
+                                required: decl.default.is_none(),
+                                default: default_val,
+                                doc: None,
+                            });
+                        }
+                        "event" => {
+                            let ev = self.parse_event_decl()?;
+                            port.global_events.push(PortComponentEvent {
+                                name: ev.name,
+                                params: ev.params,
+                                doc: None,
+                            });
+                        }
+                        other => {
+                            return self.err(format!(
+                                "expected 'property' or 'event' after 'global', got '{}'",
+                                other
+                            ))
+                        }
+                    }
+                }
+                "style_type" => {
+                    let tname = self.parse_ident()?;
+                    self.expect_str("=")?;
+                    let schema = self.parse_style_value_schema()?;
+                    let _ = self.consume_str(";");
+                    port.style_types.insert(tname, schema);
+                }
+                "style_group" => {
+                    let gname = self.parse_ident()?;
+                    self.expect_str("{")?;
+                    let mut group = std::collections::BTreeMap::new();
+                    loop {
+                        self.skip_ws();
+                        if self.consume_str("}") {
+                            break;
+                        }
+                        let prop = self.parse_ident()?;
+                        self.expect_str(":")?;
+                        let schema = self.parse_style_value_schema()?;
+                        let _ = self.consume_str(";");
+                        let _ = self.consume_str(",");
+                        group.insert(prop, schema);
+                    }
+                    port.style_groups.insert(gname, group);
                 }
                 "provides" => {
                     let group = self.parse_ident()?;
@@ -1708,6 +2174,140 @@ impl<'a> Parser<'a> {
         Ok(port)
     }
 
+    fn parse_style_unit_token(&mut self) -> Result<String, CompileError> {
+        self.skip_ws();
+        if self.peek_str("\"") {
+            return self.parse_raw_string();
+        }
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c.is_alphanumeric() || c == '%' || c == '-' || c == '_' {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            self.err("expected style unit token")
+        } else {
+            Ok(self.src[start..self.pos].to_string())
+        }
+    }
+
+    fn parse_schema_atom(&mut self) -> Result<(String, bool), CompileError> {
+        self.skip_ws();
+        if self.peek_str("\"") {
+            return Ok((self.parse_raw_string()?, true));
+        }
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c.is_alphanumeric() || c == '-' || c == '_' || c == '%' || c == '.' {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            self.err("expected style value schema")
+        } else {
+            Ok((self.src[start..self.pos].to_string(), false))
+        }
+    }
+
+    fn parse_style_value_schema(&mut self) -> Result<StyleValueSchema, CompileError> {
+        self.skip_ws();
+        if self.consume_str("[") {
+            let mut vals = Vec::new();
+            loop {
+                self.skip_ws();
+                if self.consume_str("]") {
+                    break;
+                }
+                let (atom, _) = self.parse_schema_atom()?;
+                vals.push(atom);
+                let _ = self.consume_str(",");
+            }
+            return Ok(StyleValueSchema::Enum(vals));
+        }
+
+        let (first, was_quoted) = self.parse_schema_atom()?;
+        self.skip_ws();
+
+        // Check `dimension(px, rem, %)` or `number(0..1)`
+        if !was_quoted && first == "dimension" {
+            let mut units = Vec::new();
+            if self.consume_str("(") {
+                loop {
+                    self.skip_ws();
+                    if self.consume_str(")") {
+                        break;
+                    }
+                    units.push(self.parse_style_unit_token()?);
+                    let _ = self.consume_str(",");
+                }
+            }
+            return Ok(StyleValueSchema::Dimension { units });
+        }
+        if !was_quoted && first == "number" {
+            let mut min = None;
+            let mut max = None;
+            if self.consume_str("(") {
+                self.skip_ws();
+                let start = self.pos;
+                while let Some(c) = self.peek() {
+                    if c == ')' {
+                        break;
+                    }
+                    self.advance();
+                }
+                let range_str = self.src[start..self.pos].trim();
+                self.expect_str(")")?;
+                if let Some((lo, hi)) = range_str.split_once("..") {
+                    let lo = lo.trim();
+                    let hi = hi.trim();
+                    if !lo.is_empty() {
+                        min = Some(lo.parse::<f64>().map_err(|_| CompileError {
+                            message: format!("invalid number range min '{}'", lo),
+                            line: self.line,
+                            col: self.col,
+                        })?);
+                    }
+                    if !hi.is_empty() {
+                        max = Some(hi.parse::<f64>().map_err(|_| CompileError {
+                            message: format!("invalid number range max '{}'", hi),
+                            line: self.line,
+                            col: self.col,
+                        })?);
+                    }
+                }
+            }
+            return Ok(StyleValueSchema::Number { min, max });
+        }
+
+        // Check enum union: `solid | dashed | dotted`
+        if self.peek_str("|") && !self.peek_str("||") {
+            let mut vals = vec![first];
+            while self.peek_str("|") && !self.peek_str("||") {
+                self.advance();
+                let (next_atom, _) = self.parse_schema_atom()?;
+                vals.push(next_atom);
+                self.skip_ws();
+            }
+            return Ok(StyleValueSchema::Enum(vals));
+        }
+
+        if was_quoted {
+            return Ok(StyleValueSchema::Enum(vec![first]));
+        }
+
+        match first.as_str() {
+            "any" => Ok(StyleValueSchema::Any),
+            "color" => Ok(StyleValueSchema::Color),
+            "string" => Ok(StyleValueSchema::String),
+            _ => Ok(StyleValueSchema::Named(first)),
+        }
+    }
+
     fn parse_port_component_def(&mut self) -> Result<PortComponentDef, CompileError> {
         let name = self.parse_ident()?;
         self.expect_str("{")?;
@@ -1717,6 +2317,9 @@ impl<'a> Parser<'a> {
         let mut saw_slot_decl = false;
         let mut allows_default_slot = false;
         let mut doc = None;
+        let mut style_groups = Vec::new();
+        let mut styles = std::collections::BTreeMap::new();
+        let mut omit_styles = Vec::new();
         loop {
             self.skip_ws();
             if self.consume_str("}") {
@@ -1727,6 +2330,39 @@ impl<'a> Parser<'a> {
                 "doc" => {
                     self.expect_str(":")?;
                     doc = Some(self.parse_raw_string()?);
+                    let _ = self.consume_str(";");
+                }
+                "styles" => {
+                    self.expect_str(":")?;
+                    self.expect_str("[")?;
+                    loop {
+                        self.skip_ws();
+                        if self.consume_str("]") {
+                            break;
+                        }
+                        style_groups.push(self.parse_ident()?);
+                        let _ = self.consume_str(",");
+                    }
+                    let _ = self.consume_str(";");
+                }
+                "style" => {
+                    let pname = self.parse_ident()?;
+                    self.expect_str(":")?;
+                    let schema = self.parse_style_value_schema()?;
+                    let _ = self.consume_str(";");
+                    styles.insert(pname, schema);
+                }
+                "omit_styles" => {
+                    self.expect_str(":")?;
+                    self.expect_str("[")?;
+                    loop {
+                        self.skip_ws();
+                        if self.consume_str("]") {
+                            break;
+                        }
+                        omit_styles.push(self.parse_ident()?);
+                        let _ = self.consume_str(",");
+                    }
                     let _ = self.consume_str(";");
                 }
                 "property" => {
@@ -1759,6 +2395,8 @@ impl<'a> Parser<'a> {
                     let sname = self.parse_ident()?;
                     if sname == "default" {
                         allows_default_slot = true;
+                    } else if sname == "none" {
+                        allows_default_slot = false;
                     } else {
                         named_slots.push(sname);
                     }
@@ -1781,6 +2419,9 @@ impl<'a> Parser<'a> {
                 default: if saw_slot_decl { allows_default_slot } else { true },
                 named: named_slots,
             },
+            style_groups,
+            styles,
+            omit_styles,
         })
     }
 
@@ -1896,6 +2537,12 @@ impl<'a> Parser<'a> {
                 let v = self.parse_ident()?;
                 self.expect_str(")")?;
                 Ok(TargetPredicate::Port(v))
+            }
+            "pack" => {
+                self.expect_str("(")?;
+                let v = self.parse_ident()?;
+                self.expect_str(")")?;
+                Ok(TargetPredicate::Pack(v))
             }
             "form" => {
                 self.expect_str("(")?;
@@ -2406,57 +3053,113 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_attr_name(&mut self) -> Result<String, CompileError> {
+        let mut name = self.parse_ident()?;
+        // Support namespaced attributes like `yuai:label`, `yuai:test-id`, `yuai:focus-trap`
+        if self.peek_str(":") && !self.peek_str("::") {
+            self.advance();
+            let sub = self.parse_ident()?;
+            name.push(':');
+            name.push_str(&sub);
+        }
+        Ok(name)
+    }
+
+    fn parse_closing_tag_name(&mut self) -> Result<String, CompileError> {
+        let mut name = self.parse_ident()?;
+        while self.peek_str("::") {
+            self.advance();
+            self.advance();
+            let seg = self.parse_ident()?;
+            name.push_str("::");
+            name.push_str(&seg);
+        }
+        Ok(name)
+    }
+
     fn parse_element(&mut self) -> Result<UiNode, CompileError> {
         self.expect_str("<")?;
-        let mut tag = self.parse_ident()?;
-        let mut style_ref = None;
-        let mut extra_styles = Vec::new();
+        let first_seg = self.parse_ident()?;
+        let mut raw_segs: Vec<(String, Vec<Chunk>, bool)> = vec![(first_seg, Vec::new(), false)];
 
-        // Disambiguate `<components::Hero />` (qualified component path) from `<Column::hero::wide>` (multi-style refs).
+        // Parse all `::segment[(args)]` segments first so closing tags and scope resolution
+        // can unambiguously distinguish `<web::div::card>...</web::div>`, `<web::img src={u} />`,
+        // `<li::item(x)>...</li>`, `<components::Hero::banner />`, and `<Column::hero::wide>`.
         while self.peek_str("::") {
             self.advance();
             self.advance();
             let next_seg = self.parse_ident()?;
-            let is_ns_segment = style_ref.is_none()
-                && tag
-                    .chars()
-                    .next()
-                    .map(|c| c.is_lowercase())
-                    .unwrap_or(false)
-                && (next_seg
+            let mut args = Vec::new();
+            let mut had_parens = false;
+            if self.peek_str("(") {
+                had_parens = true;
+                self.advance();
+                loop {
+                    self.skip_ws();
+                    if self.consume_str(")") {
+                        break;
+                    }
+                    args.push(self.parse_expr_chunk()?);
+                    if !self.consume_str(",") {
+                        self.expect_str(")")?;
+                        break;
+                    }
+                }
+            }
+            raw_segs.push((next_seg, args, had_parens));
+        }
+
+        // Initial split between tag path and style refs:
+        // Consume lowercase namespace prefixes leading into an Uppercase segment (`components::Hero`),
+        // otherwise keep the first segment as `tag` and treat remaining segments as candidate style refs
+        // (which closing-tag matching or `resolve_ui_scopes` can promote for lowercase target components like `<web::img />`).
+        let mut tag_seg_count = 1usize;
+        if raw_segs[0]
+            .0
+            .chars()
+            .next()
+            .map(|c| c.is_lowercase())
+            .unwrap_or(false)
+        {
+            while tag_seg_count < raw_segs.len() {
+                let (ref seg, _, had_parens) = raw_segs[tag_seg_count];
+                if had_parens {
+                    break;
+                }
+                if seg
                     .chars()
                     .next()
                     .map(|c| c.is_uppercase())
                     .unwrap_or(false)
-                    || self.peek_str("::"));
-
-            if is_ns_segment {
-                tag = format!("{}::{}", tag, next_seg);
-            } else {
-                let mut args = Vec::new();
-                if self.peek_str("(") {
-                    self.advance();
-                    loop {
-                        self.skip_ws();
-                        if self.consume_str(")") {
-                            break;
-                        }
-                        args.push(self.parse_expr_chunk()?);
-                        if !self.consume_str(",") {
-                            self.expect_str(")")?;
-                            break;
-                        }
-                    }
+                {
+                    tag_seg_count += 1;
+                    break;
                 }
-                let sref = StyleRef {
-                    name: next_seg,
-                    args,
-                };
-                if style_ref.is_none() {
-                    style_ref = Some(sref);
+                // Lookahead: if a later segment is uppercase (e.g. `a::b::Hero`), keep consuming namespace segments
+                let later_upper = raw_segs[tag_seg_count + 1..].iter().any(|(s, _, hp)| {
+                    !*hp && s.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
+                });
+                if later_upper {
+                    tag_seg_count += 1;
                 } else {
-                    extra_styles.push(sref);
+                    break;
                 }
+            }
+        }
+
+        let tag = raw_segs[..tag_seg_count]
+            .iter()
+            .map(|(s, _, _)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("::");
+        let mut style_ref = None;
+        let mut extra_styles = Vec::new();
+        for (name, args, _) in raw_segs[tag_seg_count..].iter().cloned() {
+            let sref = StyleRef { name, args };
+            if style_ref.is_none() {
+                style_ref = Some(sref);
+            } else {
+                extra_styles.push(sref);
             }
         }
 
@@ -2520,14 +3223,15 @@ impl<'a> Parser<'a> {
             if self.peek_str("/>") || self.peek_str(">") {
                 break;
             }
-            let attr_name = self.parse_ident()?;
-            self.expect_str("=")?;
+            let attr_name = self.parse_attr_name()?;
             self.skip_ws();
 
             if attr_name.starts_with("on")
                 && attr_name.len() > 2
                 && attr_name.chars().nth(2).unwrap().is_uppercase()
             {
+                self.expect_str("=")?;
+                self.skip_ws();
                 let event = attr_name[2..].to_lowercase();
                 self.expect_str("{")?;
                 let (params, handler) = self.parse_event_handler()?;
@@ -2538,17 +3242,25 @@ impl<'a> Parser<'a> {
                     handler,
                 });
             } else {
-                let value = if self.peek_str("\"") {
-                    self.parse_string_expr_chunk()?
-                } else if self.consume_str("{") {
-                    let chunk = self.parse_expr_chunk()?;
-                    self.expect_str("}")?;
-                    chunk
+                let value = if self.consume_str("=") {
+                    self.skip_ws();
+                    if self.peek_str("\"") {
+                        self.parse_string_expr_chunk()?
+                    } else if self.consume_str("{") {
+                        let chunk = self.parse_expr_chunk()?;
+                        self.expect_str("}")?;
+                        chunk
+                    } else {
+                        return self.err(format!(
+                            "expected string or {{expr}} for attribute '{}'",
+                            attr_name
+                        ));
+                    }
                 } else {
-                    return self.err(format!(
-                        "expected string or {{expr}} for attribute '{}'",
-                        attr_name
-                    ));
+                    // Boolean shorthand attribute (e.g. `<web::details open>` or `<web::input disabled />`)
+                    Chunk {
+                        ops: vec![Op::PushConst(Value::Bool(true))],
+                    }
                 };
                 if is_component {
                     props.push((attr_name, value));
@@ -2610,12 +3322,44 @@ impl<'a> Parser<'a> {
         }
 
         self.expect_str(">")?;
-        let close_tag = format!("</{}", tag);
-        let children = self.parse_ui_nodes_until(&close_tag)?;
-        self.expect_str(&close_tag)?;
+        let children = self.parse_ui_nodes_until("</")?;
+        self.expect_str("</")?;
+        let close_name = self.parse_closing_tag_name()?;
         self.expect_str(">")?;
 
-        if tag == "slot" {
+        // Reconcile closing tag with `raw_segs` (e.g. `<web::div::card>...</web::div>` vs `<li::item(x)>...</li>`)
+        let close_parts: Vec<&str> = close_name.split("::").collect();
+        let close_matches_prefix = close_parts.len() <= raw_segs.len()
+            && close_parts
+                .iter()
+                .enumerate()
+                .all(|(i, p)| raw_segs[i].0 == *p && (i == 0 || !raw_segs[i].2));
+        if !close_matches_prefix {
+            return self.err(format!(
+                "mismatched closing tag '</{}>' for opening tag '<{}>'",
+                close_name, tag
+            ));
+        }
+
+        let close_parts_len = close_parts.len();
+        let (final_style_ref, final_extra_styles) = if close_parts_len != tag_seg_count {
+            let mut sr = None;
+            let mut ex = Vec::new();
+            for (name, args, _) in raw_segs[close_parts_len..].iter().cloned() {
+                let sref = StyleRef { name, args };
+                if sr.is_none() {
+                    sr = Some(sref);
+                } else {
+                    ex.push(sref);
+                }
+            }
+            (sr, ex)
+        } else {
+            (style_ref, extra_styles)
+        };
+        let final_tag = close_name;
+
+        if final_tag == "slot" {
             Ok(UiNode::Slot {
                 name: extract_slot_name(&attrs),
             })
@@ -2632,18 +3376,18 @@ impl<'a> Parser<'a> {
             })
         } else if is_component {
             Ok(UiNode::ComponentRef {
-                name: tag,
-                style_ref,
-                extra_styles,
+                name: final_tag,
+                style_ref: final_style_ref,
+                extra_styles: final_extra_styles,
                 props,
                 events,
                 children,
             })
         } else {
             Ok(UiNode::Element {
-                tag,
-                style_ref,
-                extra_styles,
+                tag: final_tag,
+                style_ref: final_style_ref,
+                extra_styles: final_extra_styles,
                 attrs,
                 events,
                 children,

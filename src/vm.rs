@@ -1765,8 +1765,10 @@ impl Vm {
                                     &mut dummy_cmds,
                                     &mut dummy_routes,
                                 );
-                                rendered_attrs.insert(prop_decl.name.clone(), v.to_display_string());
-                                rendered_props.insert(prop_decl.name.clone(), v);
+                                if !matches!(v, Value::Null) {
+                                    rendered_attrs.insert(prop_decl.name.clone(), v.to_display_string());
+                                    rendered_props.insert(prop_decl.name.clone(), v);
+                                }
                             }
                         }
                         for (pname, pchunk) in props {
@@ -1783,7 +1785,9 @@ impl Vm {
                                 Some(collectors),
                                 &prop_site,
                             );
-                            rendered_attrs.insert(pname.clone(), v.to_display_string());
+                            if !matches!(v, Value::Null) {
+                                rendered_attrs.insert(pname.clone(), v.to_display_string());
+                            }
                             rendered_props.insert(pname.clone(), v);
                         }
                         let mut event_names = Vec::new();

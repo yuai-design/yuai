@@ -549,6 +549,7 @@ component Main {
             scheme: "dark".into(),
             width: 1440,
             capabilities: vec!["hover".into(), "gpu_canvas".into()],
+            packs: Vec::new(),
         };
         let (mut vm, batch) = Vm::init_with_target(bundle.clone(), Route::default(), garnet_target);
         let did = match &batch.demands[0] {
@@ -588,6 +589,7 @@ component Main {
             scheme: "dark".into(),
             width: 80,
             capabilities: vec!["keyboard".into()],
+            packs: Vec::new(),
         };
         let (mut vm_tui, _) = Vm::init_with_target(bundle, Route::default(), tui_target);
         vm_tui.dispatch(InputEvent::DataResult {
@@ -1881,6 +1883,7 @@ component Main {
             scheme: "dark".into(),
             width: 1280,
             capabilities: vec!["hover".into()],
+            packs: Vec::new(),
         };
         let (mut vm, _) = Vm::init_with_target(bundle.clone(), Route::default(), gtk4_target);
         let html_gtk = html::render_nodes_html(&vm.rendered);
@@ -1906,6 +1909,7 @@ component Main {
             scheme: "light".into(),
             width: 412,
             capabilities: vec!["touch".into()],
+            packs: Vec::new(),
         };
         let (mut vm_a, _) = Vm::init_with_target(bundle, Route::default(), android_target);
         let html_a = html::render_nodes_html(&vm_a.rendered);
@@ -1994,6 +1998,392 @@ component Main {
         let inline_bundle = compile(inline_port_src).expect("compile inline provides component");
         let (vm_in, _) = Vm::init(inline_bundle, Route::default());
         assert!(html::render_nodes_html(&vm_in.rendered).contains("<Ribbon"));
+    }
+
+    #[test]
+    fn universal_direct_binding_manifests_packs_style_schemas_yuai_protocol_and_pruning() {
+        let web_manifest_src = r#"
+port web {
+  form: desktop
+  capabilities: [hover, pointer, rich_layout, css_custom_properties]
+  protocols: [a11y, tooltip, focus, shortcuts]
+
+  global property id: String = null
+  global property class: String = null
+  global event click()
+
+  style_type Length = dimension(px, rem, em, %, vw, vh)
+  style_type BorderStyle = solid | dashed | dotted | double | none
+
+  style_group box_model {
+    padding: Length;
+    width: Length;
+    height: Length;
+    border-style: BorderStyle;
+    opacity: number(0..1);
+    color: color;
+  }
+
+  provides component div {
+    styles: [box_model]
+    slot default
+  }
+
+  provides component img {
+    styles: [box_model]
+    style object-fit: fill | contain | cover | none | scale-down;
+    property src: String
+    property alt: String = ""
+    slot none
+  }
+
+  provides component dialog {
+    styles: [box_model]
+    property open: Bool = false
+    event close()
+    slot default
+  }
+}
+
+module std {
+  component Image {
+    property src: String
+    property alt: String = ""
+    fun render {
+      <web::img src={src} alt={alt} />
+    }
+  }
+}
+"#;
+
+        let gtk4_manifest_src = r#"
+port gtk4 {
+  form: desktop
+  capabilities: [hover, pointer, rich_layout]
+  protocols: [a11y, tooltip, focus, shortcuts]
+
+  style_type Px = dimension(px)
+
+  style_group widget {
+    padding: Px;
+    opacity: number(0..1);
+    border-style: solid | dashed;
+  }
+
+  provides component Box {
+    styles: [widget]
+    property orientation: String = "vertical"
+    slot default
+  }
+
+  provides component Picture {
+    styles: [widget]
+    property file: String
+    property alternative-text: String = ""
+    slot none
+  }
+}
+
+module std {
+  component Image {
+    property src: String
+    property alt: String = ""
+    fun render {
+      <gtk4::Picture file={src} alternative-text={alt} />
+    }
+  }
+}
+"#;
+
+        let adwaita_pack_src = r#"
+pack adwaita for gtk4 {
+  capabilities: [adaptive_chrome]
+  provides component HeaderBar {
+    styles: [widget]
+    property title: String = ""
+    slot start
+    slot end
+  }
+}
+"#;
+
+        // 1. Single-file `.port.yuai` & `.pack.yuai` compile + lossless JSON & postcard round-trip
+        let web_bundle = compile(web_manifest_src).expect("compile web.port.yuai");
+        let web_json = web_bundle.to_json_pretty().expect("to_json_pretty");
+        let web_from_json = Bundle::from_json(&web_json).expect("Bundle::from_json");
+        assert_eq!(web_from_json.ports.len(), 1);
+        assert_eq!(web_from_json.ports[0].name, "web");
+        assert_eq!(web_from_json.components.len(), 1);
+        assert_eq!(web_from_json.components[0].name, "std::Image");
+
+        // Postcard .ybc round-trip with StyleValueSchema
+        let web_bytes = web_bundle.to_bytes().expect("to_bytes");
+        let web_from_ybc = Bundle::from_bytes(&web_bytes).expect("from_bytes");
+        assert_eq!(web_from_ybc.ports[0].style_types, web_bundle.ports[0].style_types);
+        assert_eq!(web_from_ybc.ports[0].style_groups, web_bundle.ports[0].style_groups);
+
+        // Loader accepts full Bundle JSON seamlessly
+        let loaded_web = ports::load_manifest_from_json(&web_json).expect("load_manifest_from_json");
+        assert_eq!(loaded_web.ports.len(), 1);
+        assert!(loaded_web.bundle.is_some());
+
+        let gtk4_bundle = compile(gtk4_manifest_src).expect("compile gtk4.port.yuai");
+        let adwaita_bundle = compile_with_ports(adwaita_pack_src, &gtk4_bundle.ports)
+            .expect("compile adwaita.pack.yuai");
+        assert!(adwaita_bundle.ports[0].is_pack());
+        assert!(adwaita_bundle.ports[0].is_compatible_with("gtk4"));
+        assert!(!adwaita_bundle.ports[0].is_compatible_with("web"));
+
+        // 2. Lowercase direct native components (`<web::img::cover />`, `<web::div::card>`, `use web::{img, dialog}`),
+        //    boolean shorthand attrs (`<dialog open>`), and `yuai:*` protocol lowering in SSR HTML!
+        let web_app_src = r#"
+use web::{img, dialog}
+
+component Main {
+  style cover {
+    object-fit: cover;
+    padding: 8px 16px;
+    opacity: 0.9;
+  }
+  style card {
+    padding: 1rem;
+    border-style: dotted;
+  }
+  fun render {
+    <web::div::card id="hero-box" yuai:role="region" yuai:label="Hero section" yuai:test-id="hero">
+      <img::cover src="/banner.png" alt="Banner" yuai:tooltip="Main banner" />
+      <dialog open yuai:focus-trap={true}>"Notice"</dialog>
+    </web::div>
+  }
+}
+"#;
+        let web_app = compile_with_ports(web_app_src, &web_bundle.ports).expect("compile web app");
+        let diags = ports::check_source_with_ports(
+            web_app_src,
+            &["web".into()],
+            &web_bundle.ports,
+        )
+        .expect("check web app");
+        assert!(diags.is_empty(), "expected 0 diags on valid web app, got {:?}", diags);
+
+        let (vm, _) = Vm::init(web_app, Route::default());
+        let html_out = html::render_nodes_html(&vm.rendered);
+        assert!(html_out.contains("<div"), "{}", html_out);
+        assert!(html_out.contains("id=\"hero-box\""), "{}", html_out);
+        assert!(html_out.contains("role=\"region\""), "{}", html_out);
+        assert!(html_out.contains("aria-label=\"Hero section\""), "{}", html_out);
+        assert!(html_out.contains("data-testid=\"hero\""), "{}", html_out);
+        assert!(html_out.contains("<img"), "{}", html_out);
+        assert!(html_out.contains("src=\"/banner.png\""), "{}", html_out);
+        assert!(html_out.contains("title=\"Main banner\""), "{}", html_out);
+        // Null optional global props like `class` must NOT leak empty attributes!
+        assert!(!html_out.contains("id=\"\""), "{}", html_out);
+        assert!(html_out.contains("<dialog"), "{}", html_out);
+        assert!(html_out.contains("open"), "{}", html_out);
+        assert!(html_out.contains("data-yuai-focus-trap=\"true\""), "{}", html_out);
+
+        // 3. Unknown `yuai:*` attribute is rejected at compile time
+        let bad_proto_src = r#"
+component Main {
+  fun render {
+    <web::div yuai:bogus="nope">"hi"</web::div>
+  }
+}
+"#;
+        let err = compile_with_ports(bad_proto_src, &web_bundle.ports)
+            .expect_err("unknown yuai:* attr should fail");
+        assert!(err.message.contains("yuai:bogus"), "{}", err.message);
+
+        // 4. Per-component style check (`E0105`): `object-fit` is valid on `web::img` but NOT `web::div`!
+        let bad_comp_style_src = r#"
+component Main {
+  style bad {
+    object-fit: cover;
+  }
+  fun render {
+    <web::div::bad>"hi"</web::div>
+  }
+}
+"#;
+        let d_e0105 = ports::check_source_with_ports(
+            bad_comp_style_src,
+            &["web".into()],
+            &web_bundle.ports,
+        )
+        .expect("check E0105");
+        assert!(
+            d_e0105.iter().any(|d| d.code == "E0105" && d.prop_name == "object-fit"),
+            "expected E0105 for object-fit on web::div, got {:?}",
+            d_e0105
+        );
+
+        // 5. Style value schema checks (`E0106`):
+        //    - `border-style: dotted` invalid on gtk4 (only `solid | dashed`)
+        //    - `opacity: 1.5` exceeds `number(0..1)`
+        //    - `padding: 2rem` invalid unit on gtk4 (`dimension(px)`)
+        let bad_val_src = r#"
+component Main {
+  style bad_gtk {
+    border-style: dotted;
+    opacity: 1.5;
+    padding: 2rem;
+  }
+  fun render {
+    <gtk4::Box::bad_gtk>"hi"</gtk4::Box>
+  }
+}
+"#;
+        let d_e0106 = ports::check_source_with_ports(
+            bad_val_src,
+            &["gtk4".into()],
+            &gtk4_bundle.ports,
+        )
+        .expect("check E0106");
+        assert!(
+            d_e0106.iter().any(|d| d.code == "E0106" && d.prop_name == "border-style"),
+            "expected E0106 for border-style: dotted on gtk4, got {:?}",
+            d_e0106
+        );
+        assert!(
+            d_e0106.iter().any(|d| d.code == "E0106" && d.prop_name == "opacity"),
+            "expected E0106 for opacity: 1.5, got {:?}",
+            d_e0106
+        );
+        assert!(
+            d_e0106.iter().any(|d| d.code == "E0106" && d.prop_name == "padding"),
+            "expected E0106 for padding: 2rem on gtk4, got {:?}",
+            d_e0106
+        );
+
+        // 6. Multi-pack target composition via `yuai.toml` `[targets.<name>]` + `pack(adwaita)` + incompatibility rejection
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "yuai_multipack_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(tmp_dir.join("web.port.yuai"), web_manifest_src).unwrap();
+        std::fs::write(tmp_dir.join("gtk4.port.yuai"), gtk4_manifest_src).unwrap();
+        std::fs::write(tmp_dir.join("adwaita.pack.yuai"), adwaita_pack_src).unwrap();
+
+        let good_toml = r#"
+[targets.web]
+base = "web.port.yuai"
+
+[targets.linux]
+base = "gtk4.port.yuai"
+packs = ["adwaita.pack.yuai"]
+
+[targets.bare_gtk]
+base = "gtk4.port.yuai"
+"#;
+        let cfg = ports::ProjectConfig::from_toml(good_toml, &tmp_dir).expect("parse good yuai.toml");
+        assert_eq!(cfg.composed_targets.len(), 3);
+
+        // Incompatible pack attachment must fail crisply
+        let bad_toml = r#"
+[targets.broken]
+base = "web.port.yuai"
+packs = ["adwaita.pack.yuai"]
+"#;
+        let bad_cfg_err = ports::ProjectConfig::from_toml(bad_toml, &tmp_dir)
+            .expect_err("incompatible pack should fail");
+        assert!(bad_cfg_err.contains("adwaita") && bad_cfg_err.contains("web"), "{}", bad_cfg_err);
+
+        // Guarded `pack(adwaita)` passes across `[linux, bare_gtk, web]` AND auto-merges `std::Image`!
+        let multi_app_src = r#"
+use std::Image
+
+component Main {
+  fun render {
+    <Column>
+      {when target {
+        pack(adwaita) => <adwaita::HeaderBar title="GNOME" />
+        port(gtk4) => <gtk4::Box>"Plain GTK4"</gtk4::Box>
+        _ => <web::div>"Web"</web::div>
+      }}
+      <Image src="/logo.png" alt="Logo" />
+    </Column>
+  }
+}
+"#;
+        let diags_multi = ports::check_source_with_config(
+            multi_app_src,
+            &["web".into(), "linux".into(), "bare_gtk".into()],
+            &cfg.ports,
+            &cfg.manifest_bundles,
+            Some(&cfg),
+        )
+        .expect("check multi-pack + std::Image");
+        assert!(diags_multi.is_empty(), "expected 0 diags, got {:?}", diags_multi);
+
+        // Unguarded `<adwaita::HeaderBar />` fails with E0104 on `bare_gtk` (even though base is gtk4!)
+        let unguarded_pack_src = r#"
+component Main {
+  fun render {
+    <adwaita::HeaderBar title="Oops" />
+  }
+}
+"#;
+        let d_pack = ports::check_source_with_config(
+            unguarded_pack_src,
+            &["linux".into(), "bare_gtk".into()],
+            &cfg.ports,
+            &cfg.manifest_bundles,
+            Some(&cfg),
+        )
+        .expect("check unguarded pack");
+        assert!(
+            d_pack.iter().any(|d| d.code == "E0104" && d.prop_name == "adwaita::HeaderBar"),
+            "expected E0104 for unguarded adwaita::HeaderBar on bare_gtk, got {:?}",
+            d_pack
+        );
+
+        // Render merged `std::Image` on `web` vs `gtk4` targets!
+        let merged_bundle = compiler::compile_with_options(
+            multi_app_src,
+            &cfg.ports,
+            &cfg.manifest_bundles,
+            None,
+        )
+        .expect("compile merged std::Image");
+        let (vm_web, _) = Vm::init_with_target(merged_bundle.clone(), Route::default(), Target::web_desktop());
+        let html_w = html::render_nodes_html(&vm_web.rendered);
+        assert!(html_w.contains("<img") && html_w.contains("src=\"/logo.png\""), "{}", html_w);
+
+        let gtk_with_adw = Target {
+            port: "gtk4".into(),
+            form: "desktop".into(),
+            scheme: "dark".into(),
+            width: 1280,
+            capabilities: vec!["hover".into()],
+            packs: vec!["adwaita".into()],
+        };
+        let (vm_gtk, _) = Vm::init_with_target(merged_bundle, Route::default(), gtk_with_adw);
+        let html_g = html::render_nodes_html(&vm_gtk.rendered);
+        assert!(html_g.contains("<HeaderBar") && html_g.contains("title=\"GNOME\""), "{}", html_g);
+        assert!(html_g.contains("<Picture") && html_g.contains("file=\"/logo.png\""), "{}", html_g);
+
+        // 7. Inactive-target `when target` pruning: compile/check for `web`-only WITHOUT loading `gtk4` manifest!
+        let prune_src = r#"
+component Main {
+  fun render {
+    {when target {
+      port(web) => <web::img src="/a.png" alt="A" />
+      port(gtk4) => <gtk4::NonExistentUnloadedWidget foo="bar" />
+    }}
+  }
+}
+"#;
+        let pruned_diags = ports::check_source_with_ports(
+            prune_src,
+            &["web".into()],
+            &web_bundle.ports,
+        )
+        .expect("inactive gtk4 arm should be pruned without loading gtk4 manifest");
+        assert!(pruned_diags.is_empty(), "got {:?}", pruned_diags);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     fn find_all_tag_ids(nodes: &[RenderedNode], target: &str) -> Vec<u32> {

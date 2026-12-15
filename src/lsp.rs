@@ -208,20 +208,22 @@ fn publish_diagnostics<W: Write>(
                 for d in port_diags {
                     let line = d.line.saturating_sub(1);
                     let col = d.col.saturating_sub(1);
-                    let msg = if d.code == "E0104" {
-                        format!(
+                    let msg = match d.code {
+                        "E0104" => format!(
                             "target component `<{}>` is not provided by: {} (provided by: {})",
                             d.prop_name,
                             d.missing_on.join(", "),
                             d.supported_on.join(", ")
-                        )
-                    } else {
-                        format!(
+                        ),
+                        "E0105" | "E0106" => d.detail.clone().unwrap_or_else(|| {
+                            format!("style property `{}` invalid on {}", d.prop_name, d.missing_on.join(", "))
+                        }),
+                        _ => format!(
                             "style property `{}` is not provided by: {} (provided by: {})",
                             d.prop_name,
                             d.missing_on.join(", "),
                             d.supported_on.join(", ")
-                        )
+                        ),
                     };
                     diags.push(json!({
                         "range": {
@@ -266,11 +268,21 @@ fn hover_for_position(uri: &str, text: &str, line: usize, ch: usize) -> Option<J
         .iter()
         .find(|w| w.name == word || w.name.rsplit("::").next() == Some(word.as_str()))
     {
-        let mut md = if let Some(port) = &w.provider_port {
-            format!("**target component `{}`** *(provided by port `{}`)*\n", w.name, port)
+        let mut md = if let Some(pack) = &w.provider_pack {
+            format!(
+                "**pack component `{}`** *(pack `{}` for target `{}`)*\n",
+                w.name,
+                pack,
+                w.provider_port.as_deref().unwrap_or("any")
+            )
+        } else if let Some(port) = &w.provider_port {
+            format!("**target component `{}`** *(provided by target `{}`)*\n", w.name, port)
         } else {
             format!("**widget `{}`**\n", w.name)
         };
+        if !w.style_groups.is_empty() {
+            md.push_str(&format!("\n**Style groups:** `{}`\n", w.style_groups.join("`, `")));
+        }
         if let Some(doc) = &w.doc {
             md.push_str(&format!("\n{}\n", doc));
         }

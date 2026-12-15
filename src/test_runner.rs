@@ -48,6 +48,7 @@ fn run_single_test(bundle: &Bundle, test: &TestDef) -> TestOutcome {
                                 scheme: "light".into(),
                                 width: 1280,
                                 capabilities: p.capabilities.clone(),
+                                packs: Vec::new(),
                             })
                             .or_else(|| builtin_port(name).map(|p| p.sample_target))
                             .unwrap_or_default(),
