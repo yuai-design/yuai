@@ -198,7 +198,7 @@ fn check_ui_nodes(
                 }
                 for ev in events {
                     let mut ev_env = env.clone();
-                    if let Some(p) = &ev.param {
+                    for p in &ev.params {
                         ev_env.insert(p.clone(), "Any".into());
                     }
                     check_handler_chunk(bundle, comp, derived_names, &ev.handler, &ev_env, errors);
@@ -337,7 +337,7 @@ fn check_ui_nodes(
                 }
                 for ev in events {
                     let mut ev_env = env.clone();
-                    if let Some(p) = &ev.param {
+                    for p in &ev.params {
                         ev_env.insert(p.clone(), "Any".into());
                     }
                     check_handler_chunk(bundle, comp, derived_names, &ev.handler, &ev_env, errors);
@@ -347,7 +347,7 @@ fn check_ui_nodes(
             UiNode::HostListener { events } => {
                 for ev in events {
                     let mut ev_env = env.clone();
-                    if let Some(p) = &ev.param {
+                    for p in &ev.params {
                         ev_env.insert(p.clone(), "Any".into());
                     }
                     check_handler_chunk(bundle, comp, derived_names, &ev.handler, &ev_env, errors);
@@ -607,6 +607,10 @@ fn check_render_chunk(
             Op::ListTransform { body, .. } => {
                 check_render_chunk(bundle, comp, owner, body, env, errors);
             }
+            Op::ListReduce { init, body, .. } => {
+                check_render_chunk(bundle, comp, owner, init, env, errors);
+                check_render_chunk(bundle, comp, owner, body, env, errors);
+            }
             _ => {}
         }
     }
@@ -660,6 +664,10 @@ fn check_pure_function(
                 check_store_member_read(bundle, name, store, field, errors);
             }
             Op::ListTransform { body, .. } => {
+                check_pure_function(bundle, comp, name, body, env, errors);
+            }
+            Op::ListReduce { init, body, .. } => {
+                check_pure_function(bundle, comp, name, init, env, errors);
                 check_pure_function(bundle, comp, name, body, env, errors);
             }
             _ => {}
@@ -977,10 +985,33 @@ fn check_expr_fields_and_calls(
                     | ListTransformKind::SortByDesc => recv_ty,
                     ListTransformKind::Find => item_ty,
                     ListTransformKind::Any | ListTransformKind::All => Some("Bool".into()),
-                    ListTransformKind::Map => infer_chunk_type(bundle, comp, body, &sub_env)
-                        .map(|t| format!("List({})", t)),
+                    ListTransformKind::Map | ListTransformKind::FlatMap => {
+                        infer_chunk_type(bundle, comp, body, &sub_env)
+                            .map(|t| format!("List({})", t))
+                    }
                 };
                 stack.push(out_ty);
+            }
+            Op::ListReduce {
+                init,
+                acc_var,
+                item_var,
+                body,
+            } => {
+                let recv_ty = stack.pop().flatten();
+                let item_ty = recv_ty
+                    .as_deref()
+                    .and_then(|t| strip_generic(t, "List").map(|s| s.to_string()));
+                check_expr_fields_and_calls(bundle, comp, owner, init, &local_env, errors);
+                let mut sub_env = local_env.clone();
+                if let Some(init_ty) = infer_chunk_type(bundle, comp, init, &local_env) {
+                    sub_env.insert(acc_var.clone(), init_ty);
+                }
+                if let Some(it) = item_ty {
+                    sub_env.insert(item_var.clone(), it);
+                }
+                check_expr_fields_and_calls(bundle, comp, owner, body, &sub_env, errors);
+                stack.push(infer_chunk_type(bundle, comp, body, &sub_env));
             }
             Op::CallStoreAction { arg_count, .. } => {
                 for _ in 0..*arg_count {
@@ -1145,9 +1176,13 @@ fn infer_chunk_type(
                         recv.and_then(|t| strip_generic(&t, "List").map(|s| s.to_string()))
                     }
                     ListTransformKind::Any | ListTransformKind::All => Some("Bool".into()),
-                    ListTransformKind::Map => None,
+                    ListTransformKind::Map | ListTransformKind::FlatMap => None,
                 };
                 stack.push(out);
+            }
+            Op::ListReduce { init, .. } => {
+                let _ = stack.pop();
+                stack.push(infer_chunk_type(bundle, comp, init, env));
             }
             _ => return None,
         }

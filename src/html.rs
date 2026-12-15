@@ -223,6 +223,7 @@ fn map_tag(tag: &str) -> (&str, Option<&'static str>) {
         "Box" => ("div", None),
         "Column" => ("div", Some("display: flex; flex-direction: column")),
         "Row" => ("div", Some("display: flex; flex-direction: row")),
+        "Spacer" => ("div", Some("flex: 1 1 auto")),
         "Heading" => ("h1", None),
         "Text" => ("p", None),
         "Span" => ("span", None),
@@ -230,6 +231,10 @@ fn map_tag(tag: &str) -> (&str, Option<&'static str>) {
         "Link" => ("a", None),
         "Button" => ("button", None),
         "Input" => ("input", None),
+        "Select" => ("select", None),
+        "Option" => ("option", None),
+        "Checkbox" => ("input", None),
+        "Toggle" => ("input", None),
         "Form" => ("form", None),
         "List" => ("ul", None),
         "Item" => ("li", None),
@@ -378,9 +383,16 @@ fn render_node_html(node: &RenderedNode, out: &mut String) {
                 out.push('"');
             }
 
-            // Combine default primitive style + dynamic style_props as CSS custom properties
+            // Combine default primitive style + positioned Layer coordinates + dynamic style_props
             let mut inline_styles = Vec::new();
-            if let Some(ds) = default_style {
+            if tag == "Layer" && (attrs.contains_key("x") || attrs.contains_key("y")) {
+                let x = attrs.get("x").map(String::as_str).unwrap_or("0");
+                let y = attrs.get("y").map(String::as_str).unwrap_or("0");
+                inline_styles.push(format!(
+                    "position: fixed; left: {}px; top: {}px; z-index: 1000",
+                    x, y
+                ));
+            } else if let Some(ds) = default_style {
                 inline_styles.push(ds.to_string());
             }
             for (k, v) in style_props {
@@ -395,17 +407,29 @@ fn render_node_html(node: &RenderedNode, out: &mut String) {
                 out.push('"');
             }
 
+            if tag == "Checkbox" && !attrs.contains_key("type") {
+                out.push_str(" type=\"checkbox\"");
+            } else if tag == "Toggle" {
+                if !attrs.contains_key("type") {
+                    out.push_str(" type=\"checkbox\"");
+                }
+                if !attrs.contains_key("a11y-role") && !attrs.contains_key("role") {
+                    out.push_str(" role=\"switch\"");
+                }
+            }
+
             for (k, v) in attrs {
-                if k == "class" || k == "style" {
+                if k == "class" || k == "style" || (tag == "Layer" && (k == "x" || k == "y")) {
                     continue;
                 }
-                // Lower Yuai first-class accessibility semantics to standard ARIA attributes
+                // Lower Yuai first-class accessibility & tooltip semantics to standard HTML/ARIA attributes
                 let html_attr = match k.as_str() {
                     "a11y-role" => "role",
                     "a11y-label" => "aria-label",
                     "a11y-hint" => "aria-description",
                     "a11y-live" => "aria-live",
                     "tooltip" => "title",
+                    "tooltip-title" => "data-tooltip-title",
                     other => other,
                 };
                 if BOOLEAN_HTML_ATTRS.contains(&html_attr) {

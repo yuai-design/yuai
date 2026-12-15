@@ -110,7 +110,7 @@ pub struct Vm {
 struct BoundHandler {
     instance_path: String,
     comp_name: String,
-    param: Option<String>,
+    params: Vec<String>,
     locals: BTreeMap<String, Value>,
     parent_events: BTreeMap<String, Box<BoundHandler>>,
     chunk: Chunk,
@@ -455,8 +455,22 @@ impl Vm {
         routes: &mut Vec<RouteOp>,
     ) {
         let mut locals = bound.locals.clone();
-        if let Some(param) = &bound.param {
-            locals.insert(param.clone(), payload);
+        if bound.params.len() == 1 {
+            locals.insert(bound.params[0].clone(), payload);
+        } else if bound.params.len() > 1 {
+            if let Value::List(items) = payload {
+                for (i, pname) in bound.params.iter().enumerate() {
+                    locals.insert(
+                        pname.clone(),
+                        items.get(i).cloned().unwrap_or(Value::Null),
+                    );
+                }
+            } else {
+                locals.insert(bound.params[0].clone(), payload);
+                for pname in bound.params.iter().skip(1) {
+                    locals.insert(pname.clone(), Value::Null);
+                }
+            }
         }
         let _ = self.eval_chunk(
             &bound.instance_path,
@@ -1284,7 +1298,7 @@ impl Vm {
                         BoundHandler {
                             instance_path: instance_path.to_string(),
                             comp_name: comp.name.clone(),
-                            param: ev.param.clone(),
+                            params: ev.params.clone(),
                             locals: locals.clone(),
                             parent_events: parent_events.clone(),
                             chunk: ev.handler.clone(),
@@ -1629,24 +1643,40 @@ impl Vm {
                         node_path,
                     );
 
+                    // Narrow callback capture: only capture parent `locals` actually referenced
+                    // by this child's `on*` handlers, so unrelated parent signals (e.g. a 60Hz stream)
+                    // never bust this child's selective re-render cache!
                     let mut child_parent_events = BTreeMap::new();
+                    let mut all_captured_locals = BTreeMap::new();
                     for ev in events {
+                        let mut referenced = BTreeSet::new();
+                        collect_referenced_vars(&ev.handler, &mut referenced);
+                        for p in &ev.params {
+                            referenced.remove(p);
+                        }
+                        let mut narrowed_locals = BTreeMap::new();
+                        for var in referenced {
+                            if let Some(v) = locals.get(&var) {
+                                narrowed_locals.insert(var.clone(), v.clone());
+                                all_captured_locals.insert(var, v.clone());
+                            }
+                        }
                         child_parent_events.insert(
                             ev.event.clone(),
                             Box::new(BoundHandler {
                                 instance_path: instance_path.to_string(),
                                 comp_name: comp.name.clone(),
-                                param: ev.param.clone(),
-                                locals: locals.clone(),
+                                params: ev.params.clone(),
+                                locals: narrowed_locals,
                                 parent_events: parent_events.clone(),
                                 chunk: ev.handler.clone(),
                             }),
                         );
                     }
-                    let parent_locals_if_events = if events.is_empty() {
+                    let parent_locals_if_events = if all_captured_locals.is_empty() {
                         None
                     } else {
-                        Some(locals.clone())
+                        Some(all_captured_locals)
                     };
 
                     let mut default_nodes = Vec::new();
@@ -1764,7 +1794,7 @@ impl Vm {
                                 BoundHandler {
                                     instance_path: instance_path.to_string(),
                                     comp_name: comp.name.clone(),
-                                    param: ev.param.clone(),
+                                    params: ev.params.clone(),
                                     locals: locals.clone(),
                                     parent_events: parent_events.clone(),
                                     chunk: ev.handler.clone(),
@@ -1817,7 +1847,7 @@ impl Vm {
                         BoundHandler {
                             instance_path: instance_path.to_string(),
                             comp_name: comp.name.clone(),
-                            param: ev.param.clone(),
+                            params: ev.params.clone(),
                             locals: locals.clone(),
                             parent_events: parent_events.clone(),
                             chunk: ev.handler.clone(),
@@ -2285,7 +2315,7 @@ impl Vm {
                             &mut dummy_routes,
                         )
                     } else {
-                        Value::Null
+                        eval_builtin_function(name, &args)
                     };
                     stack.push(res);
                 }
@@ -2327,6 +2357,16 @@ impl Vm {
                                     let mut out = Vec::with_capacity(items.len());
                                     for item in items {
                                         out.push(eval_item(self, &item));
+                                    }
+                                    Value::List(out)
+                                }
+                                ListTransformKind::FlatMap => {
+                                    let mut out = Vec::new();
+                                    for item in items {
+                                        match eval_item(self, &item) {
+                                            Value::List(sub) => out.extend(sub),
+                                            other => out.push(other),
+                                        }
                                     }
                                     Value::List(out)
                                 }
@@ -2388,6 +2428,42 @@ impl Vm {
                         },
                     };
                     stack.push(res);
+                }
+                Op::ListReduce {
+                    init,
+                    acc_var,
+                    item_var,
+                    body,
+                } => {
+                    let recv = stack.pop().unwrap_or(Value::Null);
+                    let mut acc = self.eval_chunk(
+                        instance_path,
+                        comp_name,
+                        active_store,
+                        init,
+                        &mut_locals,
+                        parent_events,
+                        commands,
+                        routes,
+                    );
+                    if let Value::List(items) = recv {
+                        for item in items {
+                            let mut sub = mut_locals.clone();
+                            sub.insert(acc_var.clone(), acc);
+                            sub.insert(item_var.clone(), item);
+                            acc = self.eval_chunk(
+                                instance_path,
+                                comp_name,
+                                active_store,
+                                body,
+                                &sub,
+                                parent_events,
+                                commands,
+                                routes,
+                            );
+                        }
+                    }
+                    stack.push(acc);
                 }
                 Op::EmitEvent { event, arg_count } => {
                     let start = stack.len().saturating_sub(*arg_count);
@@ -2810,6 +2886,104 @@ fn collect_referenced_command_ids(val: &Value, out: &mut BTreeSet<u32>) {
     }
 }
 
+fn collect_referenced_vars(chunk: &Chunk, out: &mut BTreeSet<String>) {
+    for op in &chunk.ops {
+        match op {
+            Op::LoadVar(name) => {
+                out.insert(name.clone());
+            }
+            Op::InvokeCommand {
+                ok_chunk,
+                err_chunk,
+                ..
+            } => {
+                if let Some(c) = ok_chunk {
+                    collect_referenced_vars(c, out);
+                }
+                if let Some(c) = err_chunk {
+                    collect_referenced_vars(c, out);
+                }
+            }
+            Op::CreateDemand { stream_ops, .. } => {
+                for sop in stream_ops {
+                    if let StreamOp::Fold { init, reducer, .. } = sop {
+                        collect_referenced_vars(init, out);
+                        collect_referenced_vars(reducer, out);
+                    }
+                }
+            }
+            Op::ListTransform { param, body, .. } => {
+                let mut inner = BTreeSet::new();
+                collect_referenced_vars(body, &mut inner);
+                inner.remove(param);
+                out.extend(inner);
+            }
+            Op::ListReduce {
+                init,
+                acc_var,
+                item_var,
+                body,
+            } => {
+                collect_referenced_vars(init, out);
+                let mut inner = BTreeSet::new();
+                collect_referenced_vars(body, &mut inner);
+                inner.remove(acc_var);
+                inner.remove(item_var);
+                out.extend(inner);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn eval_builtin_function(name: &str, args: &[Value]) -> Value {
+    match name {
+        "min" => match (args.first().and_then(Value::as_f64), args.get(1).and_then(Value::as_f64)) {
+            (Some(a), Some(b)) => match (args.first(), args.get(1)) {
+                (Some(Value::Int(x)), Some(Value::Int(y))) => Value::Int((*x).min(*y)),
+                _ => Value::Float(a.min(b)),
+            },
+            _ => Value::Null,
+        },
+        "max" => match (args.first().and_then(Value::as_f64), args.get(1).and_then(Value::as_f64)) {
+            (Some(a), Some(b)) => match (args.first(), args.get(1)) {
+                (Some(Value::Int(x)), Some(Value::Int(y))) => Value::Int((*x).max(*y)),
+                _ => Value::Float(a.max(b)),
+            },
+            _ => Value::Null,
+        },
+        "abs" => match args.first() {
+            Some(Value::Int(n)) => Value::Int(n.abs()),
+            Some(Value::Float(f)) => Value::Float(f.abs()),
+            _ => Value::Null,
+        },
+        "floor" => args
+            .first()
+            .and_then(Value::as_f64)
+            .map(|f| Value::Int(f.floor() as i64))
+            .unwrap_or(Value::Null),
+        "ceil" => args
+            .first()
+            .and_then(Value::as_f64)
+            .map(|f| Value::Int(f.ceil() as i64))
+            .unwrap_or(Value::Null),
+        "round" => args
+            .first()
+            .and_then(Value::as_f64)
+            .map(|f| Value::Int(f.round() as i64))
+            .unwrap_or(Value::Null),
+        "clamp" => match (
+            args.first().and_then(Value::as_f64),
+            args.get(1).and_then(Value::as_f64),
+            args.get(2).and_then(Value::as_f64),
+        ) {
+            (Some(v), Some(lo), Some(hi)) => Value::Float(v.clamp(lo, hi)),
+            _ => Value::Null,
+        },
+        _ => Value::Null,
+    }
+}
+
 fn eval_builtin_method(recv: &Value, name: &str, args: &[Value]) -> Value {
     match (recv, name) {
         (Value::List(l), "len" | "length") => Value::Int(l.len() as i64),
@@ -2854,17 +3028,116 @@ fn eval_builtin_method(recv: &Value, name: &str, args: &[Value]) -> Value {
             next.push(args.first().cloned().unwrap_or(Value::Null));
             Value::List(next)
         }
+        (Value::List(l), "reverse") => {
+            let mut next = l.clone();
+            next.reverse();
+            Value::List(next)
+        }
+        (Value::List(l), "take") => {
+            let n = args
+                .first()
+                .and_then(Value::as_f64)
+                .map(|v| v.max(0.0) as usize)
+                .unwrap_or(0)
+                .min(l.len());
+            Value::List(l[..n].to_vec())
+        }
+        (Value::List(l), "skip") => {
+            let n = args
+                .first()
+                .and_then(Value::as_f64)
+                .map(|v| v.max(0.0) as usize)
+                .unwrap_or(0)
+                .min(l.len());
+            Value::List(l[n..].to_vec())
+        }
+        (Value::List(l), "sum") => {
+            let mut is_float = false;
+            let mut total = 0.0;
+            for v in l {
+                if matches!(v, Value::Float(_)) {
+                    is_float = true;
+                }
+                total += v.as_f64().unwrap_or(0.0);
+            }
+            if is_float {
+                Value::Float(total)
+            } else {
+                Value::Int(total as i64)
+            }
+        }
+        (Value::List(l), "min") => l
+            .iter()
+            .min_by(|a, b| compare_values(a, b))
+            .cloned()
+            .unwrap_or(Value::Null),
+        (Value::List(l), "max") => l
+            .iter()
+            .max_by(|a, b| compare_values(a, b))
+            .cloned()
+            .unwrap_or(Value::Null),
         (Value::String(s), "len" | "length") => Value::Int(s.chars().count() as i64),
         (Value::String(s), "isEmpty") => Value::Bool(s.is_empty()),
         (Value::String(s), "contains") => {
             let needle = args.first().map(Value::to_display_string).unwrap_or_default();
             Value::Bool(s.contains(&needle))
         }
+        (Value::String(s), "startsWith") => {
+            let prefix = args.first().map(Value::to_display_string).unwrap_or_default();
+            Value::Bool(s.starts_with(&prefix))
+        }
+        (Value::String(s), "endsWith") => {
+            let suffix = args.first().map(Value::to_display_string).unwrap_or_default();
+            Value::Bool(s.ends_with(&suffix))
+        }
+        (Value::String(s), "replace") => {
+            let from = args.first().map(Value::to_display_string).unwrap_or_default();
+            let to = args.get(1).map(Value::to_display_string).unwrap_or_default();
+            Value::String(s.replace(&from, &to))
+        }
+        (Value::String(s), "split") => {
+            let sep = args.first().map(Value::to_display_string).unwrap_or_default();
+            Value::List(s.split(&sep).map(|p| Value::String(p.to_string())).collect())
+        }
+        (Value::String(s), "substring" | "slice") => {
+            let chars: Vec<char> = s.chars().collect();
+            let start = args
+                .first()
+                .and_then(Value::as_f64)
+                .map(|n| n.max(0.0) as usize)
+                .unwrap_or(0)
+                .min(chars.len());
+            let end = args
+                .get(1)
+                .and_then(Value::as_f64)
+                .map(|n| n.max(0.0) as usize)
+                .unwrap_or(chars.len())
+                .min(chars.len());
+            if start <= end {
+                Value::String(chars[start..end].iter().collect())
+            } else {
+                Value::String(String::new())
+            }
+        }
         (Value::String(s), "toLower") => Value::String(s.to_lowercase()),
         (Value::String(s), "toUpper") => Value::String(s.to_uppercase()),
         (Value::String(s), "trim") => Value::String(s.trim().to_string()),
         (Value::Float(f), "round") => Value::Int(f.round() as i64),
         (Value::Int(n), "round") => Value::Int(*n),
+        (Value::Float(f), "floor") => Value::Int(f.floor() as i64),
+        (Value::Int(n), "floor") => Value::Int(*n),
+        (Value::Float(f), "ceil") => Value::Int(f.ceil() as i64),
+        (Value::Int(n), "ceil") => Value::Int(*n),
+        (Value::Float(f), "abs") => Value::Float(f.abs()),
+        (Value::Int(n), "abs") => Value::Int(n.abs()),
+        (v, "clamp") => match (
+            v.as_f64(),
+            args.first().and_then(Value::as_f64),
+            args.get(1).and_then(Value::as_f64),
+        ) {
+            (Some(x), Some(lo), Some(hi)) => Value::Float(x.clamp(lo, hi)),
+            _ => Value::Null,
+        },
         (Value::Map(m), "len" | "length") => Value::Int(m.len() as i64),
         (Value::Map(m), "isEmpty") => Value::Bool(m.is_empty()),
         (Value::Map(m), "has" | "contains") => {

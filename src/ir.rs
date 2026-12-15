@@ -2,13 +2,14 @@ use crate::value::Value;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const BUNDLE_VERSION: u16 = 8;
+pub const BUNDLE_VERSION: u16 = 9;
 
 /// Built-in portable UI primitive names (rendered natively by each Output Driver).
 pub const PORTABLE_PRIMITIVES: &[&str] = &[
     "Box",
     "Column",
     "Row",
+    "Spacer",
     "Heading",
     "Text",
     "Span",
@@ -16,6 +17,10 @@ pub const PORTABLE_PRIMITIVES: &[&str] = &[
     "Link",
     "Button",
     "Input",
+    "Select",
+    "Option",
+    "Checkbox",
+    "Toggle",
     "Form",
     "List",
     "Item",
@@ -236,11 +241,12 @@ pub enum TestStep {
     },
 }
 
-/// Higher-order pure list transformation kind (`.filter`, `.map`, `.sortBy`, `.sortByDesc`, `.find`, `.any`, `.all`).
+/// Higher-order pure list transformation kind (`.filter`, `.map`, `.flatMap`, `.sortBy`, `.sortByDesc`, `.find`, `.any`, `.all`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ListTransformKind {
     Filter,
     Map,
+    FlatMap,
     SortBy,
     SortByDesc,
     Find,
@@ -462,6 +468,12 @@ pub enum Op {
         param: String,
         body: Chunk,
     },
+    ListReduce {
+        init: Chunk,
+        acc_var: String,
+        item_var: String,
+        body: Chunk,
+    },
     LoadStoreSignal {
         store: String,
         field: String,
@@ -609,7 +621,8 @@ pub enum UiNode {
 pub struct HostEventBinding {
     pub kind: String,
     pub spec: Option<String>,
-    pub param: Option<String>,
+    #[serde(default)]
+    pub params: Vec<String>,
     pub handler: Chunk,
 }
 
@@ -628,6 +641,7 @@ pub struct AttrBinding {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventBinding {
     pub event: String,
-    pub param: Option<String>,
+    #[serde(default)]
+    pub params: Vec<String>,
     pub handler: Chunk,
 }

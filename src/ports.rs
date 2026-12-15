@@ -119,15 +119,30 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
         "border",
         "color",
         "background",
+        "font-family",
         "font-weight",
         "font-size",
+        "line-height",
+        "text-align",
         "text-decoration",
+        "white-space",
+        "text-overflow",
         "display",
         "flex-direction",
+        "flex-grow",
+        "flex-shrink",
+        "flex-basis",
+        "align-items",
+        "justify-content",
+        "overflow",
         "width",
         "height",
+        "min-width",
+        "min-height",
+        "max-width",
+        "max-height",
     ];
-    let base_events: &[&str] = &["click", "input", "submit"];
+    let base_events: &[&str] = &["click", "input", "change", "submit"];
 
     let mut styles: BTreeSet<String> = portable_styles.iter().map(|s| s.to_string()).collect();
     let mut events: BTreeSet<String> = base_events.iter().map(|s| s.to_string()).collect();

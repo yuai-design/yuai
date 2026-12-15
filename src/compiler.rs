@@ -515,6 +515,10 @@ fn resolve_chunk_source_calls(
             Op::ListTransform { body, .. } => {
                 resolve_chunk_source_calls(body, demand_members, store_names, store_actions);
             }
+            Op::ListReduce { init, body, .. } => {
+                resolve_chunk_source_calls(init, demand_members, store_names, store_actions);
+                resolve_chunk_source_calls(body, demand_members, store_names, store_actions);
+            }
             _ => {}
         }
     }
@@ -734,6 +738,10 @@ fn resolve_chunk_scopes(chunk: &mut Chunk, scope: &std::collections::BTreeMap<St
                 }
             }
             Op::ListTransform { body, .. } => {
+                resolve_chunk_scopes(body, scope);
+            }
+            Op::ListReduce { init, body, .. } => {
+                resolve_chunk_scopes(init, scope);
                 resolve_chunk_scopes(body, scope);
             }
             Op::LoadStoreSignal { store, .. }
@@ -2237,12 +2245,12 @@ impl<'a> Parser<'a> {
                 };
                 self.expect_str("=")?;
                 self.expect_str("{")?;
-                let (param, handler) = self.parse_event_handler()?;
+                let (params, handler) = self.parse_event_handler()?;
                 self.expect_str("}")?;
                 host_events.push(HostEventBinding {
                     kind,
                     spec,
-                    param,
+                    params,
                     handler,
                 });
             }
@@ -2279,11 +2287,11 @@ impl<'a> Parser<'a> {
             {
                 let event = attr_name[2..].to_lowercase();
                 self.expect_str("{")?;
-                let (param, handler) = self.parse_event_handler()?;
+                let (params, handler) = self.parse_event_handler()?;
                 self.expect_str("}")?;
                 events.push(EventBinding {
                     event,
-                    param,
+                    params,
                     handler,
                 });
             } else {
@@ -2400,10 +2408,48 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_event_handler(&mut self) -> Result<(Option<String>, Chunk), CompileError> {
+    fn parse_event_handler(&mut self) -> Result<(Vec<String>, Chunk), CompileError> {
         self.skip_ws();
-        // Check for arrow lambda `v => body`
+        // Check for multi-arg arrow lambda `(a, b, ...) => body`
         let save = (self.pos, self.line, self.col);
+        if self.consume_str("(") {
+            let mut params = Vec::new();
+            let mut ok = true;
+            loop {
+                self.skip_ws();
+                if self.consume_str(")") {
+                    break;
+                }
+                match self.parse_ident() {
+                    Ok(p) => params.push(p),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !self.consume_str(",") {
+                    if !self.consume_str(")") {
+                        ok = false;
+                    }
+                    break;
+                }
+            }
+            if ok && self.consume_str("=>") {
+                let chunk = if self.consume_str("{") {
+                    let c = self.parse_block_chunk()?;
+                    self.expect_str("}")?;
+                    c
+                } else {
+                    self.parse_block_chunk()?
+                };
+                return Ok((params, chunk));
+            }
+        }
+        self.pos = save.0;
+        self.line = save.1;
+        self.col = save.2;
+
+        // Check for single-arg arrow lambda `v => body`
         if let Ok(ident) = self.parse_ident() {
             if self.consume_str("=>") {
                 let chunk = if self.consume_str("{") {
@@ -2413,14 +2459,14 @@ impl<'a> Parser<'a> {
                 } else {
                     self.parse_block_chunk()?
                 };
-                return Ok((Some(ident), chunk));
+                return Ok((vec![ident], chunk));
             }
         }
         self.pos = save.0;
         self.line = save.1;
         self.col = save.2;
         let chunk = self.parse_block_chunk()?;
-        Ok((None, chunk))
+        Ok((Vec::new(), chunk))
     }
 
     /// Parses one or more statements separated by `;` (for pure `fun` bodies and multi-statement event handlers).
@@ -2802,13 +2848,39 @@ impl<'a> Parser<'a> {
                     return Ok(node);
                 }
                 "let" => {
+                    let mut bindings = Vec::new();
                     let name = self.parse_ident()?;
                     self.expect_str("=")?;
                     let value = self.parse_expr_chunk()?;
                     let _ = self.consume_str(";");
-                    let body = self.parse_ui_nodes_until("}")?;
+                    bindings.push((name, value));
+                    loop {
+                        let save_next = (self.pos, self.line, self.col);
+                        if let Ok(next_kw) = self.parse_ident() {
+                            if next_kw == "let" {
+                                let n = self.parse_ident()?;
+                                self.expect_str("=")?;
+                                let v = self.parse_expr_chunk()?;
+                                let _ = self.consume_str(";");
+                                bindings.push((n, v));
+                                continue;
+                            }
+                        }
+                        self.pos = save_next.0;
+                        self.line = save_next.1;
+                        self.col = save_next.2;
+                        break;
+                    }
+                    let mut body = self.parse_ui_nodes_until("}")?;
                     self.expect_str("}")?;
-                    return Ok(UiNode::Let { name, value, body });
+                    for (bname, bval) in bindings.into_iter().rev() {
+                        body = vec![UiNode::Let {
+                            name: bname,
+                            value: bval,
+                            body,
+                        }];
+                    }
+                    return Ok(body.into_iter().next().unwrap());
                 }
                 _ => {}
             }
@@ -3390,6 +3462,7 @@ impl<'a> Parser<'a> {
                     let list_transform = match member.as_str() {
                         "filter" => Some(ListTransformKind::Filter),
                         "map" => Some(ListTransformKind::Map),
+                        "flatMap" => Some(ListTransformKind::FlatMap),
                         "sortBy" => Some(ListTransformKind::SortBy),
                         "sortByDesc" => Some(ListTransformKind::SortByDesc),
                         "find" => Some(ListTransformKind::Find),
@@ -3397,7 +3470,31 @@ impl<'a> Parser<'a> {
                         "all" => Some(ListTransformKind::All),
                         _ => None,
                     };
-                    if let Some(kind) = list_transform {
+                    if member == "reduce" {
+                        self.expect_str("(")?;
+                        let init = self.parse_expr_chunk()?;
+                        self.expect_str(",")?;
+                        self.expect_str("(")?;
+                        let acc_var = self.parse_ident()?;
+                        self.expect_str(",")?;
+                        let item_var = self.parse_ident()?;
+                        self.expect_str(")")?;
+                        self.expect_str("=>")?;
+                        let body = if self.consume_str("{") {
+                            let c = self.parse_block_chunk()?;
+                            self.expect_str("}")?;
+                            c
+                        } else {
+                            self.parse_expr_chunk()?
+                        };
+                        self.expect_str(")")?;
+                        chunk.ops.push(Op::ListReduce {
+                            init,
+                            acc_var,
+                            item_var,
+                            body,
+                        });
+                    } else if let Some(kind) = list_transform {
                         self.expect_str("(")?;
                         let param = self.parse_ident()?;
                         self.expect_str("=>")?;

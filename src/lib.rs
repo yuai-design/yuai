@@ -1429,6 +1429,190 @@ test "store action and command signal flow" {
     }
 
     #[test]
+    fn prismatic_readiness_desktop_primitives_multi_arg_events_reduce_narrow_capture_and_ffi() {
+        let src = r##"
+theme {
+  surface: "#ffffff"
+  accent: "#0ea5e9"
+  when target {
+    scheme(dark) => {
+      surface: "#0b1120"
+    }
+  }
+}
+
+style flexCard {
+  display: flex;
+  flex-direction: column;
+  flex-grow: 1;
+  flex-shrink: 0;
+  min-height: 0;
+  overflow: hidden;
+  font-family: mono;
+  background: $surface;
+  when state {
+    hover => { border: 1px solid $accent; }
+  }
+}
+
+store Workspace {
+  signal focused : String = ""
+  fun focus(id: String, name: String) {
+    focused = "#{id}:#{name}"
+  }
+}
+
+source Metrics {
+  stream cpu() : Float
+}
+
+component Sidebar {
+  event pick(id: String, name: String)
+
+  fun render {
+    <Column::flexCard>
+      <Button onClick={emit pick("f-42", "worker-1")}>"PickFiber"</Button>
+      <Spacer />
+      <Select value="60">
+        <Option value="30">"30s"</Option>
+        <Option value="60">"1m"</Option>
+      </Select>
+      <Toggle checked={true} />
+    </Column>
+  }
+}
+
+component Main {
+  signal cpu => Metrics.cpu()
+  signal hoverX : Int = 120
+  signal hoverY : Int = 84
+
+  fun render {
+    <Row>
+      <Host onShortcut("mod+k")={hoverX = 200} />
+      <Sidebar onPick={(id, name) => Workspace.focus(id, name)} />
+      {let nums = [[1, 2], [3, 4]].flatMap(g => g);
+        let total = nums.reduce(0, (acc, n) => acc + n);
+        let clamped = clamp(max(total, 5), 0, 8);
+        let label = "fiber-main".replace("-", "_");
+        <Text tooltip-title="Summary" tooltip="Details">"Sum:#{total} Clamp:#{clamped} Label:#{label} Starts:#{label.startsWith(\"fiber\")}"</Text>
+      }
+      {when cpu {
+        Pending => <Text>"CPU:pending"</Text>
+        Ready(v) => <Text>"CPU:#{v}"</Text>
+      }}
+      <Text>"Focused:#{Workspace.focused}"</Text>
+      <Layer kind="popover" x={hoverX} y={hoverY}>
+        <Text>"Floating"</Text>
+      </Layer>
+    </Row>
+  }
+}
+"##;
+        // 1. All desktop flex/typography styles pass 4-target check cleanly!
+        let diags = ports::check_source(
+            src,
+            &["web".into(), "ios".into(), "macos".into(), "tui".into()],
+        )
+        .expect("check_source");
+        assert!(diags.is_empty(), "unexpected style diags: {:?}", diags);
+
+        let bundle = compile(src).expect("compile prismatic readiness");
+        let (mut vm, batch) = Vm::init(bundle.clone(), Route::default());
+        let html0 = html::render_nodes_html(&vm.rendered);
+        assert!(html0.contains("Sum:10 Clamp:8 Label:fiber_main Starts:true"), "{}", html0);
+        assert!(html0.contains("left: 120px; top: 84px"), "{}", html0);
+        assert!(html0.contains("data-tooltip-title=\"Summary\""), "{}", html0);
+        assert!(html0.contains("<select"), "{}", html0);
+        assert!(html0.contains("role=\"switch\""), "{}", html0);
+
+        // 2. Multi-arg event `(id, name) => Workspace.focus(id, name)` unpacks both args!
+        let btn_id = find_tag_id(&vm.rendered, "Button").unwrap();
+        vm.dispatch(InputEvent::UserEvent {
+            node_id: btn_id,
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        assert!(html::render_nodes_html(&vm.rendered).contains("Focused:f-42:worker-1"));
+
+        // 3. Narrow callback capture: 60Hz CPU stream ticks in Main MUST SKIP Sidebar
+        //    even though Sidebar has an `onPick` callback passed from Main!
+        let demand_id = match &batch.demands[0] {
+            DemandOp::Subscribe { demand_id, .. } => demand_id.clone(),
+            _ => panic!("expected cpu subscribe"),
+        };
+        let skipped_before = vm.stats.skipped_component_renders;
+        vm.dispatch(InputEvent::DataResult {
+            demand_id: demand_id.clone(),
+            ok: true,
+            value: Value::Float(42.5),
+        });
+        assert!(html::render_nodes_html(&vm.rendered).contains("CPU:42.5"));
+        assert_eq!(vm.stats.skipped_component_renders, skipped_before + 1);
+
+        vm.dispatch(InputEvent::DataResult {
+            demand_id,
+            ok: true,
+            value: Value::Float(67.0),
+        });
+        assert_eq!(vm.stats.skipped_component_renders, skipped_before + 2);
+
+        // 4. C FFI: `yuai_vm_init_with_target` + `yuai_vm_tree_json` + `yuai_vm_set_target` + `yuai_vm_stats_json`
+        let bundle_bytes = bundle.to_bytes().unwrap();
+        let route_c = std::ffi::CString::new(r#"{"path":"/","params":{}}"#).unwrap();
+        let dark_c = std::ffi::CString::new(
+            r#"{"port":"garnet","form":"desktop","scheme":"dark","width":1460,"capabilities":["hover","pointer","gpu"]}"#,
+        )
+        .unwrap();
+        let mut init_batch_ptr: *mut std::os::raw::c_char = std::ptr::null_mut();
+        let handle = crate::ffi::yuai_vm_init_with_target(
+            bundle_bytes.as_ptr(),
+            bundle_bytes.len(),
+            route_c.as_ptr(),
+            dark_c.as_ptr(),
+            &mut init_batch_ptr,
+        );
+        assert!(!handle.is_null());
+        if !init_batch_ptr.is_null() {
+            crate::ffi::yuai_string_free(init_batch_ptr);
+        }
+
+        let tree_ptr = crate::ffi::yuai_vm_tree_json(handle);
+        let tree_str = unsafe { std::ffi::CStr::from_ptr(tree_ptr) }.to_str().unwrap().to_string();
+        crate::ffi::yuai_string_free(tree_ptr);
+        let tree_json: serde_json::Value = serde_json::from_str(&tree_str).unwrap();
+        // Dark theme resolved `$surface` to `#0b1120` in both `theme` and shared `styles` + `style_states` + `active_listeners`!
+        assert_eq!(tree_json["theme"]["surface"], "#0b1120");
+        assert_eq!(tree_json["styles"]["y-shared-flexCard"]["background"], "#0b1120");
+        assert_eq!(
+            tree_json["style_states"]["y-shared-flexCard"]["hover"]["border"],
+            "1px solid #0ea5e9"
+        );
+        assert_eq!(tree_json["active_listeners"].as_array().unwrap().len(), 1);
+        assert_eq!(tree_json["target"]["port"], "garnet");
+
+        // Switch target to light scheme via `yuai_vm_set_target`
+        let light_c = std::ffi::CString::new(
+            r#"{"port":"garnet","form":"desktop","scheme":"light","width":1460,"capabilities":["hover","pointer","gpu"]}"#,
+        )
+        .unwrap();
+        let set_ptr = crate::ffi::yuai_vm_set_target(handle, light_c.as_ptr());
+        crate::ffi::yuai_string_free(set_ptr);
+        let tree2_ptr = crate::ffi::yuai_vm_tree_json(handle);
+        let tree2_str = unsafe { std::ffi::CStr::from_ptr(tree2_ptr) }.to_str().unwrap().to_string();
+        crate::ffi::yuai_string_free(tree2_ptr);
+        let tree2_json: serde_json::Value = serde_json::from_str(&tree2_str).unwrap();
+        assert_eq!(tree2_json["theme"]["surface"], "#ffffff");
+
+        let stats_ptr = crate::ffi::yuai_vm_stats_json(handle);
+        let stats_str = unsafe { std::ffi::CStr::from_ptr(stats_ptr) }.to_str().unwrap().to_string();
+        crate::ffi::yuai_string_free(stats_ptr);
+        assert!(stats_str.contains("executed_component_renders"), "{}", stats_str);
+
+        crate::ffi::yuai_vm_free(handle);
+    }
+
+    #[test]
     fn stable_keyed_node_ids_and_insert_move_patches() {
         let src = r#"
 source Rows {
