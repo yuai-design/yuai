@@ -11,7 +11,7 @@ use yuai::ports;
 use yuai::protocol::{DemandOp, InputEvent, Route, Target};
 use yuai::tui;
 use yuai::value::Value;
-use yuai::{compile_file, Bundle, Vm};
+use yuai::{compile_file, compile_file_with_ports, Bundle, Vm};
 
 #[derive(Parser)]
 #[command(name = "yuai", version, about = "Yuai UI language compiler & bytecode runner")]
@@ -29,6 +29,9 @@ enum Commands {
         /// Output directory (defaults to input file's directory)
         #[arg(short, long)]
         out_dir: Option<PathBuf>,
+        /// External `.port.json` manifest files (in addition to `yuai.toml` auto-discovery)
+        #[arg(short = 'p', long = "port-manifest")]
+        port_manifests: Vec<PathBuf>,
     },
     /// Inspect a compiled .ybc bytecode bundle
     Inspect {
@@ -161,8 +164,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Compile { input, out_dir } => {
-            let bundle = compile_file(&input)?;
+        Commands::Compile {
+            input,
+            out_dir,
+            port_manifests,
+        } => {
+            let extra_ports = ports::load_port_manifests(&port_manifests)?;
+            let bundle = compile_file_with_ports(&input, &extra_ports)?;
             let bytes = bundle.to_bytes()?;
 
             let stem = input

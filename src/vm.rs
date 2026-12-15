@@ -1801,20 +1801,67 @@ impl Vm {
                                 },
                             ));
                         }
-                        let rendered_children = self.render_nodes(
-                            comp,
-                            instance_path,
-                            node_path,
-                            children,
-                            locals,
-                            parent_events,
-                            slot,
-                            collectors,
-                            dirty_instances,
-                        );
+                        let mut rendered_children = Vec::new();
+                        for (c_idx, child) in children.iter().enumerate() {
+                            match child {
+                                UiNode::SlotFill {
+                                    name: slot_name,
+                                    children: slot_kids,
+                                } => {
+                                    let slot_path = format!("{}/slotfill:{}:{}", node_path, slot_name, c_idx);
+                                    let slot_id = self.alloc_stable_id(&slot_path);
+                                    let mut slot_attrs = BTreeMap::new();
+                                    slot_attrs.insert("name".into(), slot_name.clone());
+                                    let mut slot_props = BTreeMap::new();
+                                    slot_props.insert("name".into(), Value::String(slot_name.clone()));
+                                    let inner = self.render_nodes(
+                                        comp,
+                                        instance_path,
+                                        &slot_path,
+                                        slot_kids,
+                                        locals,
+                                        parent_events,
+                                        slot,
+                                        collectors,
+                                        dirty_instances,
+                                    );
+                                    rendered_children.push(RenderedNode::Element {
+                                        id: slot_id,
+                                        tag: "Slot".into(),
+                                        style_id: None,
+                                        extra_style_ids: Vec::new(),
+                                        style_props: BTreeMap::new(),
+                                        attrs: slot_attrs,
+                                        props: slot_props,
+                                        events: Vec::new(),
+                                        children: inner,
+                                    });
+                                }
+                                other => {
+                                    let child_path = format!("{}/wc:{}", node_path, c_idx);
+                                    let mut rendered = self.render_nodes(
+                                        comp,
+                                        instance_path,
+                                        &child_path,
+                                        std::slice::from_ref(other),
+                                        locals,
+                                        parent_events,
+                                        slot,
+                                        collectors,
+                                        dirty_instances,
+                                    );
+                                    rendered_children.append(&mut rendered);
+                                }
+                            }
+                        }
+                        let emitted_tag = if widget_def.provider_port.is_some() {
+                            name.rsplit("::").next().unwrap_or(name).to_string()
+                        } else {
+                            name.clone()
+                        };
                         out.push(RenderedNode::Element {
                             id,
-                            tag: name.clone(),
+                            tag: emitted_tag,
                             style_id,
                             extra_style_ids,
                             style_props,

@@ -323,7 +323,91 @@ fn check_ui_nodes(
                 if let Some(target_comp) = bundle.get_component(name) {
                     check_props_list("component", name, &target_comp.properties, props, errors);
                 } else if let Some(target_widget) = bundle.get_widget(name) {
-                    check_props_list("widget", name, &target_widget.properties, props, errors);
+                    let kind = if target_widget.provider_port.is_some() {
+                        "target component"
+                    } else {
+                        "widget"
+                    };
+                    check_props_list(kind, name, &target_widget.properties, props, errors);
+                    // Validate event bindings against declared events on target-provided components (or widgets with explicit events)
+                    if target_widget.provider_port.is_some() || !target_widget.events.is_empty() {
+                        for ev in events {
+                            match target_widget
+                                .events
+                                .iter()
+                                .find(|d| d.name.eq_ignore_ascii_case(&ev.event))
+                            {
+                                None => {
+                                    let avail: Vec<&str> =
+                                        target_widget.events.iter().map(|d| d.name.as_str()).collect();
+                                    let hint = if avail.is_empty() {
+                                        "none declared".to_string()
+                                    } else {
+                                        format!("available: {}", avail.join(", "))
+                                    };
+                                    errors.push(TypeError {
+                                        message: format!(
+                                            "{} `<{}>` has no event `on{}` ({})",
+                                            kind, name, ev.event, hint
+                                        ),
+                                    });
+                                }
+                                Some(decl) => {
+                                    if ev.params.len() > decl.params.len() {
+                                        errors.push(TypeError {
+                                            message: format!(
+                                                "event `{}` on `<{}>` provides {} arg(s), but handler binds {}",
+                                                decl.name,
+                                                name,
+                                                decl.params.len(),
+                                                ev.params.len()
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Validate named & default slots against target-provided component slot contract
+                    if let Some(slot_spec) = &target_widget.slots {
+                        for child in children {
+                            match child {
+                                UiNode::SlotFill {
+                                    name: slot_name, ..
+                                } => {
+                                    if !slot_spec.named.iter().any(|n| n == slot_name) {
+                                        let allowed = if slot_spec.named.is_empty() {
+                                            "none".to_string()
+                                        } else {
+                                            slot_spec.named.join(", ")
+                                        };
+                                        errors.push(TypeError {
+                                            message: format!(
+                                                "{} `<{}>` has no slot named `{}` (allowed named slots: {})",
+                                                kind, name, slot_name, allowed
+                                            ),
+                                        });
+                                    }
+                                }
+                                _ => {
+                                    if !slot_spec.default {
+                                        let allowed = if slot_spec.named.is_empty() {
+                                            "none".to_string()
+                                        } else {
+                                            slot_spec.named.join(", ")
+                                        };
+                                        errors.push(TypeError {
+                                            message: format!(
+                                                "{} `<{}>` does not accept default children; wrap children in named <Slot name=\"...\"> (allowed: {})",
+                                                kind, name, allowed
+                                            ),
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else {
                     errors.push(TypeError {
                         message: format!(

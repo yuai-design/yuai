@@ -33,7 +33,15 @@ impl PortCapabilities {
     }
 
     pub fn provides_widget(&self, name: &str) -> bool {
-        self.widgets.contains(name)
+        if self.widgets.contains(name) {
+            return true;
+        }
+        if let Some((ns, short)) = name.rsplit_once("::") {
+            if ns.eq_ignore_ascii_case(&self.name) && self.widgets.contains(short) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn provides_primitive(&self, name: &str) -> bool {
@@ -47,6 +55,10 @@ impl PortCapabilities {
         } else {
             def.primitives.clone()
         };
+        let mut widgets = def.widgets.clone();
+        for c in &def.components {
+            widgets.insert(c.name.clone());
+        }
         Self {
             name: def.name.clone(),
             sample_target: Target {
@@ -57,7 +69,7 @@ impl PortCapabilities {
                 capabilities: def.capabilities.clone(),
             },
             primitives,
-            widgets: def.widgets.clone(),
+            widgets,
             styles: def.styles.clone(),
             events: def.events.clone(),
             normalizes: def.normalizes.clone(),
@@ -72,6 +84,8 @@ impl PortCapabilities {
             capabilities: self.sample_target.capabilities.clone(),
             primitives: self.primitives.clone(),
             widgets: self.widgets.clone(),
+            components: Vec::new(),
+            enums: Vec::new(),
             styles: self.styles.clone(),
             events: self.events.clone(),
             normalizes: self.normalizes.clone(),
@@ -93,6 +107,40 @@ pub fn port_def_to_yuai(def: &PortDef) -> String {
     if !def.widgets.is_empty() {
         let items: Vec<&str> = def.widgets.iter().map(String::as_str).collect();
         out.push_str(&format!("  provides widgets {{ {} }}\n", items.join(", ")));
+    }
+    for en in &def.enums {
+        out.push_str(&format!(
+            "  provides enum {} {{ {} }}\n",
+            en.name,
+            en.variants.join(", ")
+        ));
+    }
+    for comp in &def.components {
+        out.push_str(&format!("  provides component {} {{\n", comp.name));
+        for p in &comp.properties {
+            if let Some(d) = &p.default {
+                out.push_str(&format!("    property {} : {} = {}\n", p.name, p.ty, d.to_json()));
+            } else if p.required {
+                out.push_str(&format!("    property {} : {}\n", p.name, p.ty));
+            } else {
+                out.push_str(&format!("    property {} : {} = null\n", p.name, p.ty));
+            }
+        }
+        for ev in &comp.events {
+            let ps: Vec<String> = ev
+                .params
+                .iter()
+                .map(|p| format!("{}: {}", p.name, p.ty))
+                .collect();
+            out.push_str(&format!("    event {}({})\n", ev.name, ps.join(", ")));
+        }
+        if comp.slots.default && !comp.slots.named.is_empty() {
+            out.push_str("    slot default\n");
+        }
+        for s in &comp.slots.named {
+            out.push_str(&format!("    slot {}\n", s));
+        }
+        out.push_str("  }\n");
     }
     if !def.styles.is_empty() {
         let items: Vec<&str> = def.styles.iter().map(String::as_str).collect();
@@ -491,10 +539,17 @@ impl Diagnostic {
         let pad = " ".repeat(gutter.len());
         let caret_pad = " ".repeat(self.col.saturating_sub(1));
         let carets = "^".repeat(self.line_text.trim().len().max(1));
-        let mut out = format!(
-            "error[{}]: style property `{}` is not provided by: {}\n",
-            self.code, self.prop_name, missing
-        );
+        let mut out = if self.code == "E0104" {
+            format!(
+                "error[{}]: target component `<{}>` is not provided by: {}\n",
+                self.code, self.prop_name, missing
+            )
+        } else {
+            format!(
+                "error[{}]: style property `{}` is not provided by: {}\n",
+                self.code, self.prop_name, missing
+            )
+        };
         out.push_str(&format!("{}--> {}:{}:{}\n", pad, path, self.line, self.col));
         out.push_str(&format!("{} |\n", pad));
         out.push_str(&format!("{} | {}\n", gutter, self.line_text));
@@ -503,10 +558,19 @@ impl Diagnostic {
             pad, caret_pad, carets, supported
         ));
         if !self.supported_on.is_empty() {
-            out.push_str(&format!(
-                "{} = help: run `yuai fix {} --targets ...` to automatically scope incompatible rules\n",
-                pad, path
-            ));
+            if self.code == "E0104" {
+                out.push_str(&format!(
+                    "{} = help: wrap `<{}>` in `when target {{ port({}) => ... }}`\n",
+                    pad,
+                    self.prop_name,
+                    self.supported_on.join(" || port(")
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{} = help: run `yuai fix {} --targets ...` to automatically scope incompatible rules\n",
+                    pad, path
+                ));
+            }
         }
         out
     }
@@ -529,19 +593,28 @@ pub fn check_file_with_ports(
     let mut all_extra: Vec<PortDef> = explicit_ports.to_vec();
     all_extra.extend(discover_project_config(path).ports);
 
-    if let Ok(bundle) = compiler::compile(&source) {
+    if let Ok(bundle) = compiler::compile_with_ports(&source, &all_extra) {
         if let Ok(diags) = check_source_with_bundle(&source, &bundle, target_names, &all_extra) {
             return Ok(diags);
         }
     }
-    let bundle = compiler::compile_file(path).map_err(|e| e.to_string())?;
+    let bundle = compiler::compile_file_with_ports(path, &all_extra).map_err(|e| e.to_string())?;
     check_source_with_bundle(&source, &bundle, target_names, &all_extra)
 }
 
 /// Check a `.yuai` source string against a list of target port names (supports custom `port` declarations).
 pub fn check_source(source: &str, target_names: &[String]) -> Result<Vec<Diagnostic>, String> {
-    let bundle = compiler::compile(source).map_err(|e| e.to_string())?;
-    check_source_with_bundle(source, &bundle, target_names, &[])
+    check_source_with_ports(source, target_names, &[])
+}
+
+/// Check a `.yuai` source string against target port names with external `.port.json` manifests.
+pub fn check_source_with_ports(
+    source: &str,
+    target_names: &[String],
+    extra_ports: &[PortDef],
+) -> Result<Vec<Diagnostic>, String> {
+    let bundle = compiler::compile_with_ports(source, extra_ports).map_err(|e| e.to_string())?;
+    check_source_with_bundle(source, &bundle, target_names, extra_ports)
 }
 
 fn check_source_with_bundle(
@@ -616,7 +689,133 @@ fn check_source_with_bundle(
         }
     }
 
+    // Check target-provided components (e.g. `<gtk4::HeaderBar />`) are guarded by `when target`
+    // whenever checking against targets that do not provide them (`E0104`).
+    let port_refs: Vec<&PortCapabilities> = ports.iter().collect();
+    for comp in &bundle.components {
+        check_target_components_in_nodes(
+            bundle,
+            &comp.render,
+            &port_refs,
+            &lines,
+            &mut diagnostics,
+        );
+    }
+
     Ok(diagnostics)
+}
+
+fn check_target_components_in_nodes(
+    bundle: &Bundle,
+    nodes: &[crate::ir::UiNode],
+    active_ports: &[&PortCapabilities],
+    lines: &[&str],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    use crate::ir::UiNode;
+    if active_ports.is_empty() {
+        return;
+    }
+    for node in nodes {
+        match node {
+            UiNode::WhenTarget { arms } => {
+                let mut matched_earlier: BTreeSet<String> = BTreeSet::new();
+                for (pred, body) in arms {
+                    let narrowed: Vec<&PortCapabilities> = match pred {
+                        TargetPredicate::Any => active_ports
+                            .iter()
+                            .copied()
+                            .filter(|p| !matched_earlier.contains(&p.name))
+                            .collect(),
+                        _ => active_ports
+                            .iter()
+                            .copied()
+                            .filter(|p| {
+                                !matched_earlier.contains(&p.name)
+                                    && target_matches_port_pred(
+                                        &p.sample_target,
+                                        pred,
+                                        &bundle.targets,
+                                    )
+                            })
+                            .collect(),
+                    };
+                    for p in &narrowed {
+                        matched_earlier.insert(p.name.clone());
+                    }
+                    check_target_components_in_nodes(bundle, body, &narrowed, lines, diagnostics);
+                }
+            }
+            UiNode::ComponentRef { name, children, .. } => {
+                if let Some(wdef) = bundle.get_widget(name) {
+                    if wdef.provider_port.is_some() && wdef.fallback.is_empty() {
+                        let mut missing = Vec::new();
+                        let mut supported = Vec::new();
+                        for p in active_ports {
+                            if p.provides_widget(name) {
+                                supported.push(p.name.clone());
+                            } else {
+                                missing.push(p.name.clone());
+                            }
+                        }
+                        if !missing.is_empty() {
+                            let short = name.rsplit("::").next().unwrap_or(name);
+                            let (line_no, col_no, line_text) = find_tag_location(lines, name, short);
+                            diagnostics.push(Diagnostic {
+                                code: "E0104",
+                                prop_name: name.clone(),
+                                line: line_no,
+                                col: col_no,
+                                line_text,
+                                missing_on: missing,
+                                supported_on: supported,
+                            });
+                        }
+                    }
+                }
+                check_target_components_in_nodes(bundle, children, active_ports, lines, diagnostics);
+            }
+            UiNode::Element { children, .. } | UiNode::SlotFill { children, .. } => {
+                check_target_components_in_nodes(bundle, children, active_ports, lines, diagnostics);
+            }
+            UiNode::WhenValue { arms, .. } => {
+                for (_, body) in arms {
+                    check_target_components_in_nodes(bundle, body, active_ports, lines, diagnostics);
+                }
+            }
+            UiNode::Let { body, .. } | UiNode::For { body, .. } => {
+                check_target_components_in_nodes(bundle, body, active_ports, lines, diagnostics);
+            }
+            UiNode::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                check_target_components_in_nodes(bundle, then_branch, active_ports, lines, diagnostics);
+                check_target_components_in_nodes(bundle, else_branch, active_ports, lines, diagnostics);
+            }
+            UiNode::TextStatic(_)
+            | UiNode::TextExpr(_)
+            | UiNode::HostListener { .. }
+            | UiNode::Slot { .. } => {}
+        }
+    }
+}
+
+fn find_tag_location(lines: &[&str], full: &str, short: &str) -> (usize, usize, String) {
+    let needle_full = format!("<{}", full);
+    let needle_short = format!("<{}", short);
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some(pos) = line.find(&needle_full) {
+            return (idx + 1, pos + 1, (*line).to_string());
+        }
+    }
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some(pos) = line.find(&needle_short) {
+            return (idx + 1, pos + 1, (*line).to_string());
+        }
+    }
+    (1, 1, lines.first().copied().unwrap_or("").to_string())
 }
 
 #[derive(Debug, Clone)]

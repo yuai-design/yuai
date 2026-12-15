@@ -2,7 +2,7 @@ use crate::value::Value;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const BUNDLE_VERSION: u16 = 9;
+pub const BUNDLE_VERSION: u16 = 10;
 
 /// Built-in portable UI primitive names (rendered natively by each Output Driver).
 pub const PORTABLE_PRIMITIVES: &[&str] = &[
@@ -270,13 +270,112 @@ pub struct EventDecl {
     pub params: Vec<ParamDef>,
 }
 
-/// Typed host-provided widget contract (`widget TimeSeriesChart { ... }`).
+/// Serde helper that serializes/deserializes `Option<Value>` as natural JSON literals
+/// (`true`, `280`, `"hello"`) in human-readable formats (`.port.json`) while keeping
+/// compact native `Option<Value>` encoding in binary formats (`postcard` `.ybc`).
+mod opt_value_json_friendly {
+    use crate::value::Value;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &Option<Value>, s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            let jv = val.as_ref().map(|v| v.to_json());
+            jv.serialize(s)
+        } else {
+            val.serialize(s)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+        if d.is_human_readable() {
+            let opt = Option::<serde_json::Value>::deserialize(d)?;
+            Ok(opt.map(|jv| Value::from_json(&jv)))
+        } else {
+            Option::<Value>::deserialize(d)
+        }
+    }
+}
+
+/// Typed property schema for a target-provided component inside `.port.json` or inline `port`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortComponentProp {
+    pub name: String,
+    #[serde(default = "default_any_ty")]
+    pub ty: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, with = "opt_value_json_friendly")]
+    pub default: Option<Value>,
+    #[serde(default)]
+    pub doc: Option<String>,
+}
+
+/// Typed event schema for a target-provided component.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortComponentEvent {
+    pub name: String,
+    #[serde(default)]
+    pub params: Vec<ParamDef>,
+    #[serde(default)]
+    pub doc: Option<String>,
+}
+
+/// Slot contract for a target-provided component (`default` children + named `<Slot name="..." />`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortComponentSlots {
+    #[serde(default = "default_true")]
+    pub default: bool,
+    #[serde(default)]
+    pub named: Vec<String>,
+}
+
+impl Default for PortComponentSlots {
+    fn default() -> Self {
+        Self {
+            default: true,
+            named: Vec::new(),
+        }
+    }
+}
+
+/// Typed component schema shipped by an output port (`.port.json` or `port foo { provides component Bar { ... } }`).
+/// Auto-wrapped by the compiler into a module named after the port (`<port::Component />` or `use port::Component`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PortComponentDef {
+    pub name: String,
+    #[serde(default)]
+    pub doc: Option<String>,
+    #[serde(default)]
+    pub properties: Vec<PortComponentProp>,
+    #[serde(default)]
+    pub events: Vec<PortComponentEvent>,
+    #[serde(default)]
+    pub slots: PortComponentSlots,
+}
+
+fn default_any_ty() -> String {
+    "Any".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Typed host-provided widget or target-provided component contract.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WidgetDef {
     pub name: String,
     pub properties: Vec<StateDecl>,
     pub events: Vec<EventDecl>,
     pub fallback: Vec<UiNode>,
+    /// If auto-synthesized from a port manifest (e.g. `gtk4::HeaderBar`), names the owning port (`"gtk4"`).
+    #[serde(default)]
+    pub provider_port: Option<String>,
+    /// Optional slot contract (default children + allowed named `<Slot name="..." />`).
+    #[serde(default)]
+    pub slots: Option<PortComponentSlots>,
+    #[serde(default)]
+    pub doc: Option<String>,
 }
 
 /// Open-ended output port manifest (`port garnet { ... }` or `.port.json`).
@@ -291,6 +390,10 @@ pub struct PortDef {
     pub primitives: BTreeSet<String>,
     #[serde(default)]
     pub widgets: BTreeSet<String>,
+    #[serde(default)]
+    pub components: Vec<PortComponentDef>,
+    #[serde(default)]
+    pub enums: Vec<EnumDef>,
     #[serde(default)]
     pub styles: BTreeSet<String>,
     #[serde(default)]

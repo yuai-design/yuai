@@ -23,19 +23,25 @@ impl std::error::Error for CompileError {}
 /// Compile a `.yuai` source string into a typechecked `Bundle`.
 /// Supports inline `module foo { ... }` blocks and `use` statements.
 pub fn compile(source: &str) -> Result<Bundle, CompileError> {
+    compile_with_ports(source, &[])
+}
+
+/// Compile a `.yuai` source string with external `.port.json` manifests auto-wrapped into modules
+/// named after each port (e.g. `use gtk4::HeaderBar` or `<gtk4::HeaderBar />`).
+pub fn compile_with_ports(source: &str, extra_ports: &[PortDef]) -> Result<Bundle, CompileError> {
     let mut parser = Parser::new(source);
     let parsed_mods = parser.parse_module_items("")?;
-    compile_parsed_modules(parsed_mods, Some(0))
+    compile_parsed_modules(parsed_mods, Some(0), extra_ports)
 }
 
 #[derive(Debug, Clone)]
 enum UseTree {
-    /// `use a::b::Item` or `use Item`
-    Single(Vec<String>),
+    /// `use a::b::Item` or `use a::b::Item as Alias`
+    Single(Vec<String>, Option<String>),
     /// `use a::b::*`
     Glob(Vec<String>),
-    /// `use a::b::{Item1, Item2}`
-    Group(Vec<String>, Vec<String>),
+    /// `use a::b::{Item1, Item2 as Alias}`
+    Group(Vec<String>, Vec<(String, Option<String>)>),
 }
 
 struct ParsedModule {
@@ -57,8 +63,13 @@ struct ParsedModule {
 }
 
 /// Compile a `.yuai` project rooted at `path`'s parent directory using directory-based namespacing,
-/// inline `module foo { ... }` blocks, and Rust-style `use` statements.
+/// inline `module foo { ... }` blocks, `use` statements, and auto-discovered `yuai.toml` port manifests.
 pub fn compile_file(path: &Path) -> Result<Bundle, CompileError> {
+    compile_file_with_ports(path, &[])
+}
+
+/// Compile a `.yuai` project with explicit `.port.json` manifests plus any discovered in `yuai.toml`.
+pub fn compile_file_with_ports(path: &Path, extra_ports: &[PortDef]) -> Result<Bundle, CompileError> {
     let root_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let entry_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
@@ -86,16 +97,97 @@ pub fn compile_file(path: &Path) -> Result<Bundle, CompileError> {
         all_mods.extend(mods);
     }
 
-    compile_parsed_modules(all_mods, entry_mod_idx)
+    let mut combined_ports: Vec<PortDef> = extra_ports.to_vec();
+    let discovered = crate::ports::discover_project_config(path).ports;
+    for dp in discovered {
+        if !combined_ports
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(&dp.name))
+        {
+            combined_ports.push(dp);
+        }
+    }
+
+    compile_parsed_modules(all_mods, entry_mod_idx, &combined_ports)
+}
+
+fn synthesize_port_widget(port_name: &str, comp: &PortComponentDef) -> WidgetDef {
+    let properties = comp
+        .properties
+        .iter()
+        .map(|p| {
+            let default = if let Some(val) = &p.default {
+                Some(Chunk {
+                    ops: vec![Op::PushConst(val.clone())],
+                })
+            } else if !p.required {
+                Some(Chunk {
+                    ops: vec![Op::PushConst(Value::Null)],
+                })
+            } else {
+                None
+            };
+            StateDecl {
+                name: p.name.clone(),
+                ty: p.ty.clone(),
+                default,
+            }
+        })
+        .collect();
+    let events = comp
+        .events
+        .iter()
+        .map(|e| EventDecl {
+            name: e.name.clone(),
+            params: e.params.clone(),
+        })
+        .collect();
+    WidgetDef {
+        name: format!("{}::{}", port_name, comp.name),
+        properties,
+        events,
+        fallback: Vec::new(),
+        provider_port: Some(port_name.to_string()),
+        slots: Some(comp.slots.clone()),
+        doc: comp.doc.clone(),
+    }
 }
 
 fn compile_parsed_modules(
     parsed_mods: Vec<ParsedModule>,
     entry_mod_idx: Option<usize>,
+    extra_ports: &[PortDef],
 ) -> Result<Bundle, CompileError> {
     let mut global_symbols: BTreeSet<String> = BTreeSet::new();
     let mut ns_members: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
+
+    // Auto-module-wrap every target-provided component & enum under a module named after its port
+    // (both from inline `port foo { ... }` blocks and external `.port.json` manifests).
+    let mut all_ports_for_symbols: Vec<PortDef> = extra_ports.to_vec();
+    for pm in &parsed_mods {
+        for p in &pm.ports {
+            if let Some(existing) = all_ports_for_symbols
+                .iter_mut()
+                .find(|ep| ep.name.eq_ignore_ascii_case(&p.name))
+            {
+                *existing = p.clone();
+            } else {
+                all_ports_for_symbols.push(p.clone());
+            }
+        }
+    }
+    for port in &all_ports_for_symbols {
+        let ns = port.name.clone();
+        for comp in &port.components {
+            global_symbols.insert(format!("{}::{}", ns, comp.name));
+            ns_members.entry(ns.clone()).or_default().push(comp.name.clone());
+        }
+        for en in &port.enums {
+            global_symbols.insert(format!("{}::{}", ns, en.name));
+            ns_members.entry(ns.clone()).or_default().push(en.name.clone());
+        }
+    }
 
     for pm in &parsed_mods {
         let qualify = |name: &str| -> String {
@@ -177,10 +269,10 @@ fn compile_parsed_modules(
             }
         }
 
-        // 2. Process Rust-style `use` statements
+        // 2. Process Rust-style `use` statements (including `as Alias` for disambiguation)
         for u in &pm.uses {
             match u {
-                UseTree::Single(segs) => {
+                UseTree::Single(segs, alias) => {
                     let q = segs.join("::");
                     if !global_symbols.contains(&q) {
                         return Err(CompileError {
@@ -189,8 +281,8 @@ fn compile_parsed_modules(
                             col: 1,
                         });
                     }
-                    if let Some(short) = segs.last() {
-                        scope.insert(short.clone(), q);
+                    if let Some(local_name) = alias.as_ref().or_else(|| segs.last()) {
+                        scope.insert(local_name.clone(), q);
                     }
                 }
                 UseTree::Glob(prefix) => {
@@ -213,7 +305,7 @@ fn compile_parsed_modules(
                 }
                 UseTree::Group(prefix, names) => {
                     let target_ns = prefix.join("::");
-                    for name in names {
+                    for (name, alias) in names {
                         let q = if target_ns.is_empty() {
                             name.clone()
                         } else {
@@ -226,7 +318,8 @@ fn compile_parsed_modules(
                                 col: 1,
                             });
                         }
-                        scope.insert(name.clone(), q);
+                        let local_name = alias.as_ref().unwrap_or(name);
+                        scope.insert(local_name.clone(), q);
                     }
                 }
             }
@@ -347,6 +440,29 @@ fn compile_parsed_modules(
             .or_else(|| merged_components.first())
             .map(|c| c.name.clone())
             .unwrap_or_default();
+    }
+
+    // Materialize auto-module-wrapped target-provided components & enums into the bundle
+    for port in &all_ports_for_symbols {
+        for comp in &port.components {
+            let synth = synthesize_port_widget(&port.name, comp);
+            if !merged_widgets.iter().any(|w| w.name == synth.name) {
+                merged_widgets.push(synth);
+            }
+        }
+        for en in &port.enums {
+            let mut qen = en.clone();
+            qen.name = format!("{}::{}", port.name, en.name);
+            if !merged_enums.iter().any(|e| e.name == qen.name) {
+                merged_enums.push(qen);
+            }
+        }
+        if !merged_ports
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(&port.name))
+        {
+            merged_ports.push(port.clone());
+        }
     }
 
     let mut bundle = Bundle {
@@ -1495,6 +1611,9 @@ impl<'a> Parser<'a> {
             properties,
             events,
             fallback,
+            provider_port: None,
+            slots: None,
+            doc: None,
         })
     }
 
@@ -1533,23 +1652,39 @@ impl<'a> Parser<'a> {
                 }
                 "provides" => {
                     let group = self.parse_ident()?;
-                    self.expect_str("{")?;
-                    let mut items = BTreeSet::new();
-                    loop {
-                        self.skip_ws();
-                        if self.consume_str("}") {
-                            break;
-                        }
-                        items.insert(self.parse_ident()?);
-                        let _ = self.consume_str(",");
-                        let _ = self.consume_str(";");
-                    }
                     match group.as_str() {
-                        "primitives" => port.primitives.extend(items),
-                        "widgets" => port.widgets.extend(items),
-                        "styles" => port.styles.extend(items),
-                        "events" => port.events.extend(items),
-                        other => return self.err(format!("unknown provides group '{}' in port", other)),
+                        "component" => {
+                            let comp = self.parse_port_component_def()?;
+                            port.widgets.insert(comp.name.clone());
+                            port.components.push(comp);
+                        }
+                        "enum" => {
+                            let en = self.parse_enum()?;
+                            port.enums.push(en);
+                        }
+                        _ => {
+                            self.expect_str("{")?;
+                            let mut items = BTreeSet::new();
+                            loop {
+                                self.skip_ws();
+                                if self.consume_str("}") {
+                                    break;
+                                }
+                                items.insert(self.parse_ident()?);
+                                let _ = self.consume_str(",");
+                                let _ = self.consume_str(";");
+                            }
+                            match group.as_str() {
+                                "primitives" => port.primitives.extend(items),
+                                "widgets" => port.widgets.extend(items),
+                                "styles" => port.styles.extend(items),
+                                "events" => port.events.extend(items),
+                                other => {
+                                    return self
+                                        .err(format!("unknown provides group '{}' in port", other))
+                                }
+                            }
+                        }
                     }
                 }
                 "normalizes" => {
@@ -1573,6 +1708,101 @@ impl<'a> Parser<'a> {
         Ok(port)
     }
 
+    fn parse_port_component_def(&mut self) -> Result<PortComponentDef, CompileError> {
+        let name = self.parse_ident()?;
+        self.expect_str("{")?;
+        let mut properties = Vec::new();
+        let mut events = Vec::new();
+        let mut named_slots = Vec::new();
+        let mut saw_slot_decl = false;
+        let mut allows_default_slot = false;
+        let mut doc = None;
+        loop {
+            self.skip_ws();
+            if self.consume_str("}") {
+                break;
+            }
+            let kw = self.parse_ident()?;
+            match kw.as_str() {
+                "doc" => {
+                    self.expect_str(":")?;
+                    doc = Some(self.parse_raw_string()?);
+                    let _ = self.consume_str(";");
+                }
+                "property" => {
+                    let decl = self.parse_state_decl()?;
+                    let default_val = decl.default.as_ref().and_then(|ch| {
+                        if let Some(Op::PushConst(v)) = ch.ops.first() {
+                            Some(v.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    properties.push(PortComponentProp {
+                        name: decl.name,
+                        ty: decl.ty,
+                        required: decl.default.is_none(),
+                        default: default_val,
+                        doc: None,
+                    });
+                }
+                "event" => {
+                    let ev = self.parse_event_decl()?;
+                    events.push(PortComponentEvent {
+                        name: ev.name,
+                        params: ev.params,
+                        doc: None,
+                    });
+                }
+                "slot" => {
+                    saw_slot_decl = true;
+                    let sname = self.parse_ident()?;
+                    if sname == "default" {
+                        allows_default_slot = true;
+                    } else {
+                        named_slots.push(sname);
+                    }
+                    let _ = self.consume_str(";");
+                }
+                other => {
+                    return self.err(format!(
+                        "unexpected item '{}' in port component {}",
+                        other, name
+                    ))
+                }
+            }
+        }
+        Ok(PortComponentDef {
+            name,
+            doc,
+            properties,
+            events,
+            slots: PortComponentSlots {
+                default: if saw_slot_decl { allows_default_slot } else { true },
+                named: named_slots,
+            },
+        })
+    }
+
+    fn consume_word(&mut self, kw: &str) -> bool {
+        self.skip_ws();
+        let rest = &self.src[self.pos..];
+        if let Some(after) = rest.strip_prefix(kw) {
+            let boundary = after
+                .chars()
+                .next()
+                .map(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(true);
+            if boundary {
+                for _ in 0..kw.len() {
+                    self.advance();
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     fn parse_use_decl(&mut self) -> Result<UseTree, CompileError> {
         let mut prefix = Vec::new();
         loop {
@@ -1588,7 +1818,14 @@ impl<'a> Parser<'a> {
                     if self.consume_str("}") {
                         break;
                     }
-                    names.push(self.parse_ident()?);
+                    let item = self.parse_ident()?;
+                    self.skip_ws();
+                    let alias = if self.consume_word("as") {
+                        Some(self.parse_ident()?)
+                    } else {
+                        None
+                    };
+                    names.push((item, alias));
                     if !self.consume_str(",") {
                         self.expect_str("}")?;
                         break;
@@ -1600,8 +1837,14 @@ impl<'a> Parser<'a> {
             let seg = self.parse_ident()?;
             prefix.push(seg);
             if !self.consume_str("::") {
+                self.skip_ws();
+                let alias = if self.consume_word("as") {
+                    Some(self.parse_ident()?)
+                } else {
+                    None
+                };
                 let _ = self.consume_str(";");
-                return Ok(UseTree::Single(prefix));
+                return Ok(UseTree::Single(prefix, alias));
             }
         }
     }

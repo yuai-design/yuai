@@ -27,7 +27,7 @@ pub mod vm;
 pub mod wasm;
 
 #[cfg(feature = "compiler")]
-pub use compiler::{compile, compile_file, CompileError};
+pub use compiler::{compile, compile_file, compile_file_with_ports, compile_with_ports, CompileError};
 pub use ir::Bundle;
 pub use protocol::{
     CommandInvoke, DemandKind, DemandOp, InputEvent, OutputBatch, Patch, RenderedNode, Route,
@@ -1757,6 +1757,243 @@ component Main {
         assert!(bundle_diags.is_empty(), "unexpected bundle diags: {:?}", bundle_diags);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn target_provided_components_auto_module_wrap_use_slots_typecheck_and_port_gating() {
+        let gtk4_manifest = ports::port_def_from_json(
+            r#"{
+  "name": "gtk4",
+  "form": "desktop",
+  "styles": ["padding", "color"],
+  "events": ["click"],
+  "components": [
+    {
+      "name": "HeaderBar",
+      "doc": "GTK4 client-side decorated header bar",
+      "properties": [
+        { "name": "title", "ty": "String", "required": true },
+        { "name": "showControls", "ty": "Bool", "default": true }
+      ],
+      "events": [
+        { "name": "close", "params": [] }
+      ],
+      "slots": {
+        "default": false,
+        "named": ["start", "end"]
+      }
+    }
+  ]
+}"#,
+        )
+        .expect("parse gtk4 port manifest");
+
+        let android_manifest = ports::port_def_from_json(
+            r#"{
+  "name": "android",
+  "form": "mobile",
+  "styles": ["padding", "color"],
+  "events": ["click"],
+  "components": [
+    {
+      "name": "TopAppBar",
+      "properties": [
+        { "name": "title", "ty": "String", "required": true }
+      ],
+      "events": [
+        { "name": "navClick", "params": [] }
+      ],
+      "slots": {
+        "default": false,
+        "named": ["actions"]
+      }
+    },
+    {
+      "name": "BottomSheet",
+      "properties": [
+        { "name": "dismissible", "ty": "Bool", "default": true }
+      ],
+      "events": [
+        { "name": "dismiss", "params": [] }
+      ],
+      "slots": {
+        "default": true,
+        "named": []
+      }
+    }
+  ]
+}"#,
+        )
+        .expect("parse android port manifest");
+
+        let extra_ports = vec![gtk4_manifest, android_manifest];
+
+        // 1. Fully-qualified `<gtk4::HeaderBar>` + `use android::{TopAppBar as MobileBar, BottomSheet}`
+        //    wrapped cleanly inside `when target` guards!
+        let valid_src = r##"
+use android::{TopAppBar as MobileBar, BottomSheet}
+
+component Main {
+  signal closed : Bool = false
+  signal sheetOpen : Bool = true
+
+  fun render {
+    <Column>
+      {when target {
+        port(gtk4) =>
+          <gtk4::HeaderBar title="Prismatic" onClose={closed = true}>
+            <Slot name="end">
+              <Button onClick={closed = true}>"Quit"</Button>
+            </Slot>
+          </gtk4::HeaderBar>
+        port(android) =>
+          <Column>
+            <MobileBar title="Prismatic" onNavClick={sheetOpen = true} />
+            {if sheetOpen {
+              <BottomSheet onDismiss={sheetOpen = false}>
+                <Text>"Sheet Body"</Text>
+              </BottomSheet>
+            }}
+          </Column>
+        _ =>
+          <Heading>"Prismatic"</Heading>
+      }}
+      <Text>"Closed:#{closed} Sheet:#{sheetOpen}"</Text>
+    </Column>
+  }
+}
+"##;
+
+        // Multi-target port check (`web,gtk4,android`) passes with ZERO diagnostics because every target component is guarded!
+        let diags = ports::check_source_with_ports(
+            valid_src,
+            &["web".into(), "gtk4".into(), "android".into()],
+            &extra_ports,
+        )
+        .expect("check_source_with_ports");
+        assert!(diags.is_empty(), "unexpected diags: {:?}", diags);
+
+        // Render on GTK4 target -> emits clean `<HeaderBar>` tag, default `showControls=true`, named `<Slot name="end">`, and fires `onClose`!
+        let bundle = compile_with_ports(valid_src, &extra_ports).expect("compile_with_ports");
+        let gtk4_target = Target {
+            port: "gtk4".into(),
+            form: "desktop".into(),
+            scheme: "dark".into(),
+            width: 1280,
+            capabilities: vec!["hover".into()],
+        };
+        let (mut vm, _) = Vm::init_with_target(bundle.clone(), Route::default(), gtk4_target);
+        let html_gtk = html::render_nodes_html(&vm.rendered);
+        assert!(html_gtk.contains("<HeaderBar"), "{}", html_gtk);
+        assert!(html_gtk.contains("title=\"Prismatic\""), "{}", html_gtk);
+        assert!(html_gtk.contains("showControls=\"true\""), "{}", html_gtk);
+        assert!(html_gtk.contains("<Slot"), "{}", html_gtk);
+        assert!(html_gtk.contains("name=\"end\""), "{}", html_gtk);
+        assert!(html_gtk.contains("Quit"), "{}", html_gtk);
+
+        let hb_id = find_tag_id(&vm.rendered, "HeaderBar").expect("HeaderBar node");
+        vm.dispatch(InputEvent::UserEvent {
+            node_id: hb_id,
+            event: "close".into(),
+            payload: Value::Null,
+        });
+        assert!(html::render_nodes_html(&vm.rendered).contains("Closed:true"));
+
+        // Render on Android target -> `use android::{TopAppBar as MobileBar, BottomSheet}` renders cleanly!
+        let android_target = Target {
+            port: "android".into(),
+            form: "mobile".into(),
+            scheme: "light".into(),
+            width: 412,
+            capabilities: vec!["touch".into()],
+        };
+        let (mut vm_a, _) = Vm::init_with_target(bundle, Route::default(), android_target);
+        let html_a = html::render_nodes_html(&vm_a.rendered);
+        assert!(html_a.contains("<TopAppBar"), "{}", html_a);
+        assert!(html_a.contains("<BottomSheet"), "{}", html_a);
+        assert!(html_a.contains("Sheet Body"), "{}", html_a);
+        let sheet_id = find_tag_id(&vm_a.rendered, "BottomSheet").expect("BottomSheet node");
+        vm_a.dispatch(InputEvent::UserEvent {
+            node_id: sheet_id,
+            event: "dismiss".into(),
+            payload: Value::Null,
+        });
+        assert!(html::render_nodes_html(&vm_a.rendered).contains("Sheet:false"));
+
+        // 2. Unguarded target component triggers E0104 when checking against web + gtk4!
+        let unguarded = r#"
+use gtk4::HeaderBar
+component Main {
+  fun render { <HeaderBar title="Oops" /> }
+}
+"#;
+        let ung_diags = ports::check_source_with_ports(
+            unguarded,
+            &["web".into(), "gtk4".into()],
+            &extra_ports,
+        )
+        .expect("check unguarded");
+        assert_eq!(ung_diags.len(), 1);
+        assert_eq!(ung_diags[0].code, "E0104");
+        assert_eq!(ung_diags[0].missing_on, vec!["web".to_string()]);
+        assert_eq!(ung_diags[0].supported_on, vec!["gtk4".to_string()]);
+
+        // 3. Compile-time errors: unknown prop, unknown slot, disallowed default children, unknown event!
+        let bad_slot = r#"
+use gtk4::HeaderBar
+component Main {
+  fun render {
+    <HeaderBar title="Hi">
+      <Slot name="footer"><Text>"Nope"</Text></Slot>
+    </HeaderBar>
+  }
+}
+"#;
+        let err_slot = compile_with_ports(bad_slot, &extra_ports).unwrap_err();
+        assert!(err_slot.message.contains("has no slot named `footer`"), "{}", err_slot.message);
+
+        let bad_default_child = r#"
+use gtk4::HeaderBar
+component Main {
+  fun render {
+    <HeaderBar title="Hi"><Text>"Not allowed in default slot"</Text></HeaderBar>
+  }
+}
+"#;
+        let err_def = compile_with_ports(bad_default_child, &extra_ports).unwrap_err();
+        assert!(err_def.message.contains("does not accept default children"), "{}", err_def.message);
+
+        let bad_event = r#"
+use gtk4::HeaderBar
+component Main {
+  fun render { <HeaderBar title="Hi" onExplode={}>"x"</HeaderBar> }
+}
+"#;
+        let err_ev = compile_with_ports(bad_event, &extra_ports).unwrap_err();
+        assert!(err_ev.message.contains("has no event `onexplode`"), "{}", err_ev.message);
+
+        // 4. Inline `port gtk4 { provides component ... }` works with `use gtk4::HeaderBar` without `.port.json`!
+        let inline_port_src = r#"
+port custom {
+  form: desktop
+  provides component Ribbon {
+    property label : String
+    event tap()
+    slot trailing
+  }
+}
+use custom::Ribbon
+component Main {
+  fun render {
+    <Ribbon label="Inline">
+      <Slot name="trailing"><Text>"OK"</Text></Slot>
+    </Ribbon>
+  }
+}
+"#;
+        let inline_bundle = compile(inline_port_src).expect("compile inline provides component");
+        let (vm_in, _) = Vm::init(inline_bundle, Route::default());
+        assert!(html::render_nodes_html(&vm_in.rendered).contains("<Ribbon"));
     }
 
     fn find_all_tag_ids(nodes: &[RenderedNode], target: &str) -> Vec<u32> {

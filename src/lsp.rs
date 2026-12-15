@@ -126,7 +126,7 @@ pub fn run_stdio(default_targets: Vec<String>) -> io::Result<()> {
 
                     let hover = docs
                         .get(uri)
-                        .and_then(|text| hover_for_position(text, line, ch));
+                        .and_then(|text| hover_for_position(uri, text, line, ch));
                     write_lsp_message(
                         &mut writer,
                         &json!({ "jsonrpc": "2.0", "id": id, "result": hover }),
@@ -154,13 +154,23 @@ fn publish_diagnostics<W: Write>(
     targets: &[String],
 ) -> io::Result<()> {
     let mut diags = Vec::new();
-    let compile_res = match compiler::compile(text) {
+    let mut extra_ports = Vec::new();
+    let mut effective_targets: Vec<String> = targets.to_vec();
+    if let Some(path_str) = uri.strip_prefix("file://") {
+        let p = std::path::Path::new(path_str);
+        let cfg = ports::discover_project_config(p);
+        extra_ports = cfg.ports;
+        if !cfg.targets.is_empty() {
+            effective_targets = cfg.targets;
+        }
+    }
+    let compile_res = match compiler::compile_with_ports(text, &extra_ports) {
         Ok(b) => Ok(b),
         Err(single_err) => {
             if let Some(path_str) = uri.strip_prefix("file://") {
                 let p = std::path::Path::new(path_str);
                 if p.exists() {
-                    compiler::compile_file(p)
+                    compiler::compile_file_with_ports(p, &extra_ports)
                 } else {
                     Err(single_err)
                 }
@@ -187,17 +197,32 @@ fn publish_diagnostics<W: Write>(
             let port_res = if let Some(path_str) = uri.strip_prefix("file://") {
                 let p = std::path::Path::new(path_str);
                 if p.exists() {
-                    ports::check_file(p, targets)
+                    ports::check_file_with_ports(p, &effective_targets, &extra_ports)
                 } else {
-                    ports::check_source(text, targets)
+                    ports::check_source_with_ports(text, &effective_targets, &extra_ports)
                 }
             } else {
-                ports::check_source(text, targets)
+                ports::check_source_with_ports(text, &effective_targets, &extra_ports)
             };
             if let Ok(port_diags) = port_res {
                 for d in port_diags {
                     let line = d.line.saturating_sub(1);
                     let col = d.col.saturating_sub(1);
+                    let msg = if d.code == "E0104" {
+                        format!(
+                            "target component `<{}>` is not provided by: {} (provided by: {})",
+                            d.prop_name,
+                            d.missing_on.join(", "),
+                            d.supported_on.join(", ")
+                        )
+                    } else {
+                        format!(
+                            "style property `{}` is not provided by: {} (provided by: {})",
+                            d.prop_name,
+                            d.missing_on.join(", "),
+                            d.supported_on.join(", ")
+                        )
+                    };
                     diags.push(json!({
                         "range": {
                             "start": { "line": line, "character": col },
@@ -206,12 +231,7 @@ fn publish_diagnostics<W: Write>(
                         "severity": 1,
                         "code": d.code,
                         "source": "yuai-ports",
-                        "message": format!(
-                            "style property `{}` is not provided by: {} (provided by: {})",
-                            d.prop_name,
-                            d.missing_on.join(", "),
-                            d.supported_on.join(", ")
-                        )
+                        "message": msg
                     }));
                 }
             }
@@ -231,10 +251,53 @@ fn publish_diagnostics<W: Write>(
     )
 }
 
-fn hover_for_position(text: &str, line: usize, ch: usize) -> Option<JsonValue> {
+fn hover_for_position(uri: &str, text: &str, line: usize, ch: usize) -> Option<JsonValue> {
     let line_str = text.lines().nth(line)?;
     let word = extract_word_at(line_str, ch)?;
-    let bundle = compiler::compile(text).ok()?;
+    let extra_ports = uri
+        .strip_prefix("file://")
+        .map(|p| ports::discover_project_config(std::path::Path::new(p)).ports)
+        .unwrap_or_default();
+    let bundle = compiler::compile_with_ports(text, &extra_ports).ok()?;
+
+    // Hover for target-provided components & widgets (matches both `gtk4::HeaderBar` and `HeaderBar`)
+    if let Some(w) = bundle
+        .widgets
+        .iter()
+        .find(|w| w.name == word || w.name.rsplit("::").next() == Some(word.as_str()))
+    {
+        let mut md = if let Some(port) = &w.provider_port {
+            format!("**target component `{}`** *(provided by port `{}`)*\n", w.name, port)
+        } else {
+            format!("**widget `{}`**\n", w.name)
+        };
+        if let Some(doc) = &w.doc {
+            md.push_str(&format!("\n{}\n", doc));
+        }
+        if !w.properties.is_empty() {
+            md.push_str("\n**Properties:**\n");
+            for p in &w.properties {
+                let req = if p.default.is_none() { " *(required)*" } else { "" };
+                md.push_str(&format!("- `{}`: `{}`{}\n", p.name, p.ty, req));
+            }
+        }
+        if !w.events.is_empty() {
+            md.push_str("\n**Events:**\n");
+            for ev in &w.events {
+                let ps: Vec<String> = ev.params.iter().map(|p| format!("{}: {}", p.name, p.ty)).collect();
+                md.push_str(&format!("- `{}({})`\n", ev.name, ps.join(", ")));
+            }
+        }
+        if let Some(slots) = &w.slots {
+            let mut list = Vec::new();
+            if slots.default { list.push("default".to_string()); }
+            for n in &slots.named { list.push(format!("`{}`", n)); }
+            if !list.is_empty() {
+                md.push_str(&format!("\n**Slots:** {}\n", list.join(", ")));
+            }
+        }
+        return Some(json!({ "contents": { "kind": "markdown", "value": md } }));
+    }
 
     if let Some(s) = bundle.schemas.iter().find(|s| s.name == word) {
         let fields = s
