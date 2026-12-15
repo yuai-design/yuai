@@ -1,26 +1,47 @@
 # Yuai
 
-A server-first, isomorphic UI language and portable bytecode VM with explicit input/output ports.
+A meta language for UI and a tiny, deterministic bytecode VM (`BUNDLE_VERSION = 11`) with explicit input/output ports.
 
-Core `yuai` is **completely language-agnostic**—it has zero awareness of HTTP, databases, the DOM, or host/target programming languages. It compiles `.yuai` files into compact `.ybc` bytecode bundles, emits a structured Contract Spec JSON (`yuai spec`), and supports external codegen plugins (`yuai codegen --plugin <cmd>`).
+Core `yuai` is **completely language- and renderer-agnostic**—it has zero awareness of HTTP, databases, the DOM, or host/target frameworks. It compiles `.yuai` source files into compact `.ybc` bytecode bundles (or lossless JSON via `yuai to-json`), emits a structured Contract Spec JSON (`yuai spec`), runs external source codegen plugins (`yuai codegen --plugin <cmd>`), and validates direct native platform components and typed per-component style schemas (`E0101`–`E0106`).
 
 ## Ecosystem
 
-- [`yuai-ts`](https://github.com/yuai-design/yuai-ts) — TypeScript/JavaScript Wasm host runtime, browser DOM hydration kernel, and `yuai-codegen-ts` plugin.
-- [`yuai-swift`](https://github.com/yuai-design/yuai-swift) — Native macOS & iOS SwiftUI driver (`libyuai.a` C FFI) and `yuai-codegen-swift` plugin.
-- [`yuai-crystal`](https://github.com/yuai-design/yuai-crystal) — Crystal C-FFI bindings and `yuai-codegen-crystal` plugin.
-- [`yuai-rust`](https://github.com/yuai-design/yuai-rust) — Rust typed source provider codegen plugin (`yuai-codegen-rust`).
-- [`yuai-design.github.io`](https://yuai-design.github.io) — Org website built with Yuai itself via `yuai build-static` + client-side Wasm hydration.
+Host packages split cleanly into **source packages** (host language runtime + typed bindings) and **target packages** (rendering driver + single-file `.port.yuai` / `.pack.yuai` manifests):
+
+### Source Packages (Host Languages)
+- [`yuai-source-rust`](https://github.com/yuai-design/yuai-source-rust) — Rust native VM bindings & `yuai-codegen-rust`
+- [`yuai-source-ts`](https://github.com/yuai-design/yuai-source-ts) — TypeScript/JS Wasm host runtime & `yuai-codegen-ts`
+- [`yuai-source-swift`](https://github.com/yuai-design/yuai-source-swift) — Swift C-FFI runtime & `yuai-codegen-swift`
+- [`yuai-source-crystal`](https://github.com/yuai-design/yuai-source-crystal) — Crystal C-FFI bindings & `yuai-codegen-crystal`
+- [`yuai-source-jvm`](https://github.com/yuai-design/yuai-source-jvm) — Kotlin/JVM runtime & `yuai-codegen-jvm`
+- [`yuai-source-go`](https://github.com/yuai-design/yuai-source-go) — Go C-FFI runtime & `yuai-codegen-go`
+- [`yuai-source-python`](https://github.com/yuai-design/yuai-source-python) — Python C-FFI runtime & `yuai-codegen-python`
+- [`yuai-source-dotnet`](https://github.com/yuai-design/yuai-source-dotnet) — C#/.NET P/Invoke runtime & `yuai-codegen-dotnet`
+
+### Target Packages (Renderers & Manifests)
+- [`yuai-target-web`](https://github.com/yuai-design/yuai-target-web) — Browser DOM hydration kernel + `web.port.yuai` (71 HTML5 elements + `module std`)
+- [`yuai-target-swiftui`](https://github.com/yuai-design/yuai-target-swiftui) — SwiftUI driver + `ios.port.yuai` & `macos.port.yuai`
+- [`yuai-target-compose`](https://github.com/yuai-design/yuai-target-compose) — Jetpack Compose driver + `android.port.yuai` & `material3.pack.yuai`
+- [`yuai-target-gtk4`](https://github.com/yuai-design/yuai-target-gtk4) — GTK4 driver + `gtk4.port.yuai` & `adwaita.pack.yuai`
+- [`yuai-target-winui`](https://github.com/yuai-design/yuai-target-winui) — WinUI 3 driver + `winui.port.yuai`
+- [`yuai-target-gpui`](https://github.com/yuai-design/yuai-target-gpui) — GPUI driver + `gpui.port.yuai`
+- [`yuai-target-garnet`](https://github.com/yuai-design/yuai-target-garnet) — Garnet UI driver + `garnet.port.yuai` & `garnet-charts.pack.yuai`
+- [`yuai-target-ratatui`](https://github.com/yuai-design/yuai-target-ratatui) — Ratatui terminal driver + `tui.port.yuai`
+
+### Website & Docs
+- [`yuai-design.github.io`](https://yuai-design.github.io) — Website, interactive Playground, and docs built with Yuai itself via `yuai build-static` + client-side Wasm hydration.
 
 ## Quick Start
 
 ```sh
 cargo test
 cargo run -- compile examples/portable-todos.yuai -o target/demo
+cargo run -- to-json ../yuai-target-web/web.port.yuai -o target/web.port.json
 cargo run -- build-static examples/portable-todos.yuai -o target/site -d examples/todos-fixtures.json
 cargo run -- render target/demo/portable-todos.ybc -d examples/todos-fixtures.json --driver tui
-cargo run -- check examples/web-only-card.yuai --targets web,ios,tui
+cargo run -- check examples/web-only-card.yuai --targets web,ios,macos,tui
 cargo run -- fix examples/web-only-card.yuai --targets web,ios,tui
+cargo run -- test examples/portable-todos.yuai
 cargo run -- spec examples/portable-todos.yuai
 ```
 
