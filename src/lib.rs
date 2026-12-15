@@ -718,6 +718,7 @@ component Main {
   state picked : String = ""
   state toast : String = ""
   state sev : String = "Critical"
+  signal gc = Idle
 
   fun render {
     <Column>
@@ -739,13 +740,13 @@ component Main {
         <Slot name="header"><Text>"HDR"</Text></Slot>
         <Text>"BODY"</Text>
       </Panel>
-      <Button onClick={
-        Runtime.gc(pid: 9) {
+      <Button disabled={gc.isRunning} onClick={
+        gc = Runtime.gc(pid: 9) {
           ok(msg) => { toast = "OK:#{msg}" }
           err(e) => { toast = "ERR:#{e}" }
         }
       }>"GC"</Button>
-      {when Runtime.gc {
+      {when gc {
         Idle => <Text>"GC:idle"</Text>
         Running => <Text>"GC:running"</Text>
         Succeeded(v) => <Text>"GC:ok:#{v}"</Text>
@@ -847,6 +848,220 @@ component Bad {
 }
 "##;
         assert!(compile(impure).unwrap_err().message.contains("cannot mutate state"));
+    }
+
+    #[test]
+    fn unified_signals_commands_loops_derived_and_streams() {
+        let src = r##"
+source Runtime {
+  stream cpu(pid: Int) : Float
+  command gc(pid: Int) : Result(String, Any)
+}
+
+component JobBadge {
+  property label : String
+  property status : Signal(CommandState(String, Any))
+
+  fun render {
+    {when status {
+      Idle => <Text>"#{label}:idle"</Text>
+      Running => <Text>"#{label}:running"</Text>
+      Succeeded(msg) => <Text>"#{label}:ok:#{msg}"</Text>
+      Failed(e) => <Text>"#{label}:err:#{e}"</Text>
+    }}
+  }
+}
+
+component CpuSummary {
+  property samples : Signal(QueryState(List(Float)))
+
+  fun render {
+    {when samples {
+      Pending => <Text>"CPU:pending"</Text>
+      Ready(pts) => <Text>"CPU:count=#{pts.len}"</Text>
+      Failed(e) => <Text>"CPU:err:#{e}"</Text>
+    }}
+  }
+}
+
+component Main {
+  signal activePid : Int = 9
+  signal pidLabel => "PID-#{activePid}"
+  signal cpu => Runtime.cpu(pid: activePid).window(2)
+  signal mainGc : Signal(CommandState(String, Any)) = Idle
+  signal jobs = {}
+
+  fun render {
+    <Column>
+      <Text>{pidLabel}</Text>
+      <CpuSummary samples={cpu} />
+      {when cpu {
+        Pending => <Text>"INLINE:pending"</Text>
+        Ready(pts) => <Text>"INLINE:last=#{pts[pts.len - 1]}"</Text>
+        Failed(e) => <Text>"INLINE:err:#{e}"</Text>
+      }}
+      <Button onClick={activePid = 10}>"Switch"</Button>
+      <Button onClick={mainGc = Runtime.gc(pid: activePid)}>"MainGC"</Button>
+      <JobBadge label="Main" status={mainGc} />
+      {for pid of [9, 10] key pid {
+        <Row>
+          <Button onClick={jobs[pid] = Runtime.gc(pid: pid)}>"GC-#{pid}"</Button>
+          <JobBadge label="Row-#{pid}" status={jobs[pid]} />
+        </Row>
+      }}
+    </Column>
+  }
+}
+"##;
+        let bundle = compile(src).expect("compile unified signals");
+        let (mut vm, batch) = Vm::init(bundle.clone(), Route::default());
+
+        // Single host subscription for `signal cpu => Runtime.cpu(pid: 9).window(2)` shared by child + inline when
+        assert_eq!(batch.demands.len(), 1);
+        let demand_pid9 = match &batch.demands[0] {
+            DemandOp::Subscribe { demand_id, .. } => demand_id.clone(),
+            _ => panic!("expected subscribe"),
+        };
+        let html0 = html::render_nodes_html(&vm.rendered);
+        assert!(html0.contains("PID-9"), "{}", html0);
+        assert!(html0.contains("CPU:pending"), "{}", html0);
+        assert!(html0.contains("INLINE:pending"), "{}", html0);
+        assert!(html0.contains("Main:idle"), "{}", html0);
+        assert!(html0.contains("Row-9:idle"), "{}", html0);
+        assert!(html0.contains("Row-10:idle"), "{}", html0);
+
+        // Stream ticks update BOTH CpuSummary child and inline `when cpu` from one rolling window
+        for v in [10.0, 20.0, 30.0] {
+            vm.dispatch(InputEvent::StreamDelta {
+                demand_id: demand_pid9.clone(),
+                op: crate::protocol::StreamDeliveryOp::Append,
+                value: Value::Float(v),
+            });
+        }
+        let html_stream = html::render_nodes_html(&vm.rendered);
+        assert!(html_stream.contains("CPU:count=2"), "{}", html_stream);
+        assert!(html_stream.contains("INLINE:last=30"), "{}", html_stream);
+
+        // Per-row command signals in loop are completely isolated!
+        let btns = find_all_tag_ids(&vm.rendered, "Button");
+        // btns: [0]=Switch, [1]=MainGC, [2]=GC-9, [3]=GC-10
+        let b_row9 = vm.dispatch(InputEvent::UserEvent {
+            node_id: btns[2],
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        let cmd_row9 = b_row9.commands[0].command_id;
+        let html_r9 = html::render_nodes_html(&vm.rendered);
+        assert!(html_r9.contains("Row-9:running"), "{}", html_r9);
+        assert!(html_r9.contains("Row-10:idle"), "{}", html_r9);
+        assert!(html_r9.contains("Main:idle"), "{}", html_r9);
+
+        // Fire Row-10 concurrently while Row-9 is still running
+        let b_row10 = vm.dispatch(InputEvent::UserEvent {
+            node_id: btns[3],
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        let cmd_row10 = b_row10.commands[0].command_id;
+        assert_ne!(cmd_row9, cmd_row10);
+
+        // Complete Row-9 with success and Row-10 with error
+        vm.dispatch(InputEvent::CommandResult {
+            command_id: cmd_row9,
+            ok: true,
+            value: Value::String("freed 8MB".into()),
+        });
+        vm.dispatch(InputEvent::CommandResult {
+            command_id: cmd_row10,
+            ok: false,
+            value: Value::String("busy".into()),
+        });
+        let html_done = html::render_nodes_html(&vm.rendered);
+        assert!(html_done.contains("Row-9:ok:freed 8MB"), "{}", html_done);
+        assert!(html_done.contains("Row-10:err:busy"), "{}", html_done);
+        assert!(html_done.contains("Main:idle"), "{}", html_done);
+
+        // Race safety: invoke MainGC twice; stale first result must NOT clobber second invocation!
+        let b_m1 = vm.dispatch(InputEvent::UserEvent {
+            node_id: btns[1],
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        let cmd_m1 = b_m1.commands[0].command_id;
+        let b_m2 = vm.dispatch(InputEvent::UserEvent {
+            node_id: btns[1],
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        let cmd_m2 = b_m2.commands[0].command_id;
+        vm.dispatch(InputEvent::CommandResult {
+            command_id: cmd_m1,
+            ok: false,
+            value: Value::String("stale-error".into()),
+        });
+        // Main must STILL be running because `mainGc` now holds `cmd_m2`!
+        assert!(html::render_nodes_html(&vm.rendered).contains("Main:running"));
+        // Stale cmd_m1 should have been GC'd from command_states
+        assert!(!vm.command_states.contains_key(&cmd_m1));
+
+        // Snapshot + restore preserves active command signal state
+        let snap = vm.snapshot().expect("snapshot");
+        let mut restored = Vm::restore(bundle, &snap).expect("restore");
+        assert!(html::render_nodes_html(&restored.rendered).contains("Row-9:ok:freed 8MB"));
+        assert!(html::render_nodes_html(&restored.rendered).contains("Row-10:err:busy"));
+        assert!(html::render_nodes_html(&restored.rendered).contains("Main:running"));
+
+        // Completing cmd_m2 on the original VM transitions Main from Running -> Succeeded
+        vm.dispatch(InputEvent::CommandResult {
+            command_id: cmd_m2,
+            ok: true,
+            value: Value::String("ok2".into()),
+        });
+        assert!(html::render_nodes_html(&vm.rendered).contains("Main:ok:ok2"));
+
+        // Changing derived dependency `activePid = 10` unsubscribes pid 9 and subscribes pid 10
+        let b_switch = restored.dispatch(InputEvent::UserEvent {
+            node_id: btns[0],
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        assert!(html::render_nodes_html(&restored.rendered).contains("PID-10"));
+        assert!(b_switch.demands.iter().any(|d| matches!(d, DemandOp::Unsubscribe { demand_id } if demand_id == &demand_pid9)));
+        assert!(b_switch.demands.iter().any(|d| matches!(d, DemandOp::Subscribe { source, query, .. } if source == "Runtime" && query == "cpu")));
+
+        // Verify compile-time diagnostics for old global command observation and invalid signal mutation
+        let old_global = r#"
+source Runtime { command gc(pid: Int) : Result(String, Any) }
+component Bad {
+  fun render {
+    {when Runtime.gc { Idle => <Text>"x"</Text> }}
+  }
+}
+"#;
+        let err_global = compile(old_global).unwrap_err();
+        assert!(err_global.message.contains("bind it to a signal"), "{}", err_global.message);
+
+        let bad_mutate_derived = r#"
+component Bad {
+  signal count = 0
+  signal doubled => count * 2
+  fun render {
+    <Button onClick={doubled = 5}>"No"</Button>
+  }
+}
+"#;
+        let err_derived = compile(bad_mutate_derived).unwrap_err();
+        assert!(err_derived.message.contains("derived signal"), "{}", err_derived.message);
+
+        let bad_eq_demand = r##"
+source S { query q() : Int }
+component Bad {
+  signal x = S.q()
+  fun render { <Text>"#{x.value}"</Text> }
+}
+"##;
+        let err_eq = compile(bad_eq_demand).unwrap_err();
+        assert!(err_eq.message.contains("use `signal x => S.q(...)`"), "{}", err_eq.message);
     }
 
     #[test]

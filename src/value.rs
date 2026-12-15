@@ -2,9 +2,24 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// First-class reactive signal reference stored in VM values and snapshots.
+/// Completely deterministic and serializable with zero closures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignalRef {
+    /// Per-invocation command lifecycle signal backed by `command_states[command_id]`.
+    Command(u32),
+    /// Constant idle command signal (default before first invocation, or after resetting to `Idle`).
+    CommandIdle,
+    /// Query or stream demand signal backed by `source_cache[demand_id]` or `stream_views[view_key]`.
+    Demand {
+        demand_id: String,
+        view_key: Option<String>,
+    },
+}
+
 /// Strictly serializable, deterministic runtime value.
-/// Supports structured data, inline binary buffers (`Bytes`), and opaque host
-/// resource references (`Handle`) without exposing closures or raw pointers.
+/// Supports structured data, inline binary buffers (`Bytes`), opaque host
+/// resource references (`Handle`), and first-class reactive `Signal` references.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Value {
     Null,
@@ -18,6 +33,7 @@ pub enum Value {
         id: u64,
         version: u64,
     },
+    Signal(SignalRef),
     List(Vec<Value>),
     Map(BTreeMap<String, Value>),
 }
@@ -32,6 +48,8 @@ impl Value {
             Value::String(s) => !s.is_empty(),
             Value::Bytes(b) => !b.is_empty(),
             Value::Handle { .. } => true,
+            Value::Signal(SignalRef::CommandIdle) => false,
+            Value::Signal(_) => true,
             Value::List(l) => !l.is_empty(),
             Value::Map(m) => !m.is_empty(),
         }
@@ -54,6 +72,11 @@ impl Value {
             Value::String(s) => s.clone(),
             Value::Bytes(b) => format!("<bytes:{}>", b.len()),
             Value::Handle { kind, id, version } => format!("<handle:{}#{}@{}>", kind, id, version),
+            Value::Signal(SignalRef::CommandIdle) => "Idle".to_string(),
+            Value::Signal(SignalRef::Command(id)) => format!("<signal:command#{}>", id),
+            Value::Signal(SignalRef::Demand { demand_id, .. }) => {
+                format!("<signal:demand:{}>", demand_id)
+            }
             Value::List(_) | Value::Map(_) => self.to_json().to_string(),
         }
     }
@@ -116,7 +139,10 @@ impl Value {
                     Value::Null
                 }
             }
-            (Value::Map(map), Value::String(k)) => map.get(k).cloned().unwrap_or(Value::Null),
+            (Value::Map(map), idx) => map
+                .get(&idx.to_display_string())
+                .cloned()
+                .unwrap_or(Value::Null),
             _ => Value::Null,
         }
     }
@@ -153,6 +179,26 @@ impl Value {
                         version,
                     };
                 }
+                if let Some(skind) = obj.get("$signal").and_then(|v| v.as_str()) {
+                    return match skind {
+                        "command_idle" => Value::Signal(SignalRef::CommandIdle),
+                        "command" => Value::Signal(SignalRef::Command(
+                            obj.get("id").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                        )),
+                        "demand" => Value::Signal(SignalRef::Demand {
+                            demand_id: obj
+                                .get("demand_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            view_key: obj
+                                .get("view_key")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                        }),
+                        _ => Value::Null,
+                    };
+                }
                 let mut map = BTreeMap::new();
                 for (k, val) in obj {
                     map.insert(k.clone(), Value::from_json(val));
@@ -176,6 +222,21 @@ impl Value {
                 "$handle": kind,
                 "id": id,
                 "version": version,
+            }),
+            Value::Signal(SignalRef::CommandIdle) => serde_json::json!({
+                "$signal": "command_idle",
+            }),
+            Value::Signal(SignalRef::Command(id)) => serde_json::json!({
+                "$signal": "command",
+                "id": id,
+            }),
+            Value::Signal(SignalRef::Demand {
+                demand_id,
+                view_key,
+            }) => serde_json::json!({
+                "$signal": "demand",
+                "demand_id": demand_id,
+                "view_key": view_key,
             }),
             Value::List(l) => serde_json::Value::Array(l.iter().map(Value::to_json).collect()),
             Value::Map(m) => {

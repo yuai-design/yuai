@@ -648,7 +648,7 @@ pub struct Snapshot {
     #[serde(default)]
     pub stream_views: BTreeMap<String, QueryState>,
     #[serde(default)]
-    pub command_states: BTreeMap<String, CommandState>,
+    pub command_states: BTreeMap<u32, CommandState>,
     pub active_demands: BTreeMap<String, ActiveDemand>,
     #[serde(default)]
     pub active_listeners: BTreeMap<String, ActiveListener>,

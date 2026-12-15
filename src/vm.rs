@@ -1,7 +1,7 @@
 use crate::ir::*;
 use crate::protocol::*;
 use crate::signing::{self, VerifyError};
-use crate::value::{CommandState, QueryState, Value};
+use crate::value::{CommandState, QueryState, SignalRef, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Portable, deterministic Yuai Bytecode VM with stable keyed node IDs,
@@ -17,8 +17,8 @@ pub struct Vm {
     pub source_cache: BTreeMap<String, QueryState>,
     /// Per-call-site accumulated stream views (e.g. `.window(300)`, `.collect()`, `.keyed("id")`, `.fold(...)`).
     pub stream_views: BTreeMap<String, QueryState>,
-    /// Observable command lifecycle keyed by `"Source.command"`.
-    pub command_states: BTreeMap<String, CommandState>,
+    /// Per-invocation command lifecycle keyed by unique `command_id` (referenced via `Value::Signal(SignalRef::Command(id))`).
+    pub command_states: BTreeMap<u32, CommandState>,
     pub active_demands: BTreeMap<String, ActiveDemand>,
     pub active_listeners: BTreeMap<String, ActiveListener>,
     /// Stable identity-based node ID table persisted across renders and snapshots.
@@ -225,10 +225,9 @@ impl Vm {
                 value,
             } => {
                 if let Some(pending) = self.pending_commands.remove(&command_id) {
-                    let cmd_key = format!("{}.{}", pending.source, pending.command);
                     if ok {
                         self.command_states
-                            .insert(cmd_key, CommandState::Succeeded(value.clone()));
+                            .insert(command_id, CommandState::Succeeded(value.clone()));
                         if let Some(ok_chunk) = &pending.ok_chunk {
                             let mut locals = pending.locals.clone();
                             if let Some(v) = &pending.ok_var {
@@ -284,7 +283,7 @@ impl Vm {
                         }
                     } else {
                         self.command_states
-                            .insert(cmd_key, CommandState::Failed(value.clone()));
+                            .insert(command_id, CommandState::Failed(value.clone()));
                         if let Some(err_chunk) = &pending.err_chunk {
                             let mut locals = pending.locals.clone();
                             if let Some(v) = &pending.err_var {
@@ -590,12 +589,51 @@ impl Vm {
             }
         }
         self.active_listeners = new_listeners;
+        self.gc_command_states();
 
         OutputBatch {
             patches,
             demands: demand_ops,
             commands,
             listeners: listener_ops,
+        }
+    }
+
+    /// Prune completed `command_states` entries no longer pending or referenced by any component state.
+    fn gc_command_states(&mut self) {
+        let mut live: BTreeSet<u32> = self.pending_commands.keys().copied().collect();
+        for inst_map in self.instance_state.values() {
+            for val in inst_map.values() {
+                collect_referenced_command_ids(val, &mut live);
+            }
+        }
+        self.command_states.retain(|id, _| live.contains(id));
+    }
+
+    fn eval_derived_signals(
+        &mut self,
+        comp: &ComponentDef,
+        instance_path: &str,
+        locals: &mut BTreeMap<String, Value>,
+        parent_events: &BTreeMap<String, Box<BoundHandler>>,
+        demands: &mut BTreeMap<String, ActiveDemand>,
+    ) {
+        let mut dummy_cmds = Vec::new();
+        for d in &comp.derived {
+            if let Some(chunk) = &d.default {
+                let site = format!("{}/sig:{}", instance_path, d.name);
+                let val = self.eval_chunk_with_demands(
+                    instance_path,
+                    &comp.name,
+                    chunk,
+                    locals,
+                    parent_events,
+                    &mut dummy_cmds,
+                    Some(demands),
+                    &site,
+                );
+                locals.insert(d.name.clone(), val);
+            }
         }
     }
 
@@ -606,9 +644,10 @@ impl Vm {
     ) -> Vec<RenderedNode> {
         let entry_name = self.bundle.entry.clone();
         if let Some(comp) = self.bundle.get_component(&entry_name).cloned() {
-            let locals = BTreeMap::new();
+            let mut locals = BTreeMap::new();
             let parent_events = BTreeMap::new();
             self.ensure_instance_state(&comp, "root", &locals);
+            self.eval_derived_signals(&comp, "root", &mut locals, &parent_events, demands);
             self.render_nodes(
                 &comp,
                 "root",
@@ -684,13 +723,15 @@ impl Vm {
             }
             UiNode::TextExpr(chunk) => {
                 let id = self.alloc_stable_id(node_path);
-                let val = self.eval_chunk(
+                let val = self.eval_chunk_with_demands(
                     instance_path,
                     &comp.name,
                     chunk,
                     locals,
                     parent_events,
                     &mut dummy_cmds,
+                    Some(demands),
+                    node_path,
                 );
                 out.push(RenderedNode::Text {
                     id,
@@ -776,13 +817,16 @@ impl Vm {
                 }
 
                 for attr in attrs {
-                    let val = self.eval_chunk(
+                    let attr_site = format!("{}/attr:{}", node_path, attr.name);
+                    let val = self.eval_chunk_with_demands(
                         instance_path,
                         &comp.name,
                         &attr.value,
                         locals,
                         parent_events,
                         &mut dummy_cmds,
+                        Some(demands),
+                        &attr_site,
                     );
                     rendered_attrs.insert(attr.name.clone(), val.to_display_string());
                     rendered_props.insert(attr.name.clone(), val);
@@ -994,107 +1038,95 @@ impl Vm {
                     }
                 }
             }
-            UiNode::WhenCommand {
-                source,
-                command,
-                idle,
-                running,
-                succeeded_var,
-                succeeded,
-                failed_var,
-                failed,
-            } => {
-                let cmd_key = format!("{}.{}", source, command);
-                let cstate = self
-                    .command_states
-                    .get(&cmd_key)
-                    .cloned()
-                    .unwrap_or(CommandState::Idle);
-                match cstate {
-                    CommandState::Idle => {
-                        let p = format!("{}/cmd_idle", node_path);
-                        let mut branch = self.render_nodes(
-                            comp,
-                            instance_path,
-                            &p,
-                            idle,
-                            locals,
-                            parent_events,
-                            slot,
-                            demands,
-                            listeners,
-                        );
-                        out.append(&mut branch);
-                    }
-                    CommandState::Running => {
-                        let p = format!("{}/cmd_running", node_path);
-                        let mut branch = self.render_nodes(
-                            comp,
-                            instance_path,
-                            &p,
-                            running,
-                            locals,
-                            parent_events,
-                            slot,
-                            demands,
-                            listeners,
-                        );
-                        out.append(&mut branch);
-                    }
-                    CommandState::Succeeded(val) => {
-                        let mut sub_locals = locals.clone();
-                        if let Some(var) = succeeded_var {
-                            sub_locals.insert(var.clone(), val);
-                        }
-                        let p = format!("{}/cmd_ok", node_path);
-                        let mut branch = self.render_nodes(
-                            comp,
-                            instance_path,
-                            &p,
-                            succeeded,
-                            &sub_locals,
-                            parent_events,
-                            slot,
-                            demands,
-                            listeners,
-                        );
-                        out.append(&mut branch);
-                    }
-                    CommandState::Failed(err) => {
-                        let mut sub_locals = locals.clone();
-                        if let Some(var) = failed_var {
-                            sub_locals.insert(var.clone(), err);
-                        }
-                        let p = format!("{}/cmd_err", node_path);
-                        let mut branch = self.render_nodes(
-                            comp,
-                            instance_path,
-                            &p,
-                            failed,
-                            &sub_locals,
-                            parent_events,
-                            slot,
-                            demands,
-                            listeners,
-                        );
-                        out.append(&mut branch);
-                    }
-                }
-            }
             UiNode::WhenValue { expr, arms } => {
-                let val = self.eval_chunk(
+                let val = self.eval_chunk_with_demands(
                     instance_path,
                     &comp.name,
                     expr,
                     locals,
                     parent_events,
                     &mut dummy_cmds,
+                    Some(demands),
+                    node_path,
                 );
+                let has_idle_arm = arms.iter().any(|(pat, _)| {
+                    matches!(pat, ValuePattern::Variant { name, .. } if name == "Idle")
+                });
+                let has_stale_arm = arms.iter().any(|(pat, _)| {
+                    matches!(pat, ValuePattern::Variant { name, .. } if name == "Stale")
+                });
+
+                // Resolve Signal references (Command / Demand) into (variant_name, optional_payload)
+                let signal_discriminant: Option<(&str, Option<Value>)> = match &val {
+                    Value::Signal(SignalRef::CommandIdle) => Some(("Idle", None)),
+                    Value::Signal(SignalRef::Command(cmd_id)) => {
+                        match self.command_states.get(cmd_id).cloned().unwrap_or(CommandState::Idle) {
+                            CommandState::Idle => Some(("Idle", None)),
+                            CommandState::Running => Some(("Running", None)),
+                            CommandState::Succeeded(v) => Some(("Succeeded", Some(v))),
+                            CommandState::Failed(e) => Some(("Failed", Some(e))),
+                        }
+                    }
+                    Value::Signal(SignalRef::Demand {
+                        demand_id,
+                        view_key,
+                    }) => {
+                        let qstate = if let Some(vk) = view_key {
+                            self.stream_views
+                                .get(vk)
+                                .cloned()
+                                .unwrap_or(QueryState::Pending)
+                        } else {
+                            self.source_cache
+                                .get(demand_id)
+                                .cloned()
+                                .unwrap_or(QueryState::Pending)
+                        };
+                        match qstate {
+                            QueryState::Pending => Some(("Pending", None)),
+                            QueryState::Ready(v) => Some(("Ready", Some(v))),
+                            QueryState::Stale(v) => {
+                                if has_stale_arm {
+                                    Some(("Stale", Some(v)))
+                                } else {
+                                    Some(("Ready", Some(v)))
+                                }
+                            }
+                            QueryState::Failed(e) => Some(("Failed", Some(e))),
+                        }
+                    }
+                    Value::Null if has_idle_arm => Some(("Idle", None)),
+                    _ => None,
+                };
+
                 for (arm_idx, (pat, body)) in arms.iter().enumerate() {
-                    let matched = match pat {
-                        ValuePattern::Wildcard => true,
-                        ValuePattern::Literal(lit) => &val == lit,
-                        ValuePattern::Variant(v) => val.to_display_string() == *v,
+                    let mut sub_locals = locals.clone();
+                    let matched = if let Some((variant_name, payload)) = &signal_discriminant {
+                        match pat {
+                            ValuePattern::Wildcard => true,
+                            ValuePattern::Variant { name, binding } if name == variant_name => {
+                                if let (Some(var), Some(p)) = (binding, payload) {
+                                    sub_locals.insert(var.clone(), p.clone());
+                                }
+                                true
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        match pat {
+                            ValuePattern::Wildcard => true,
+                            ValuePattern::Literal(lit) => &val == lit,
+                            ValuePattern::Variant { name, binding } => {
+                                if val.to_display_string() == *name {
+                                    if let Some(var) = binding {
+                                        sub_locals.insert(var.clone(), val.clone());
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        }
                     };
                     if matched {
                         let p = format!("{}/wv#{}", node_path, arm_idx);
@@ -1103,7 +1135,7 @@ impl Vm {
                             instance_path,
                             &p,
                             body,
-                            locals,
+                            &sub_locals,
                             parent_events,
                             slot,
                             demands,
@@ -1136,13 +1168,16 @@ impl Vm {
                 }
             }
             UiNode::Let { name, value, body } => {
-                let val = self.eval_chunk(
+                let let_site = format!("{}/let:{}", node_path, name);
+                let val = self.eval_chunk_with_demands(
                     instance_path,
                     &comp.name,
                     value,
                     locals,
                     parent_events,
                     &mut dummy_cmds,
+                    Some(demands),
+                    &let_site,
                 );
                 let mut sub_locals = locals.clone();
                 sub_locals.insert(name.clone(), val);
@@ -1165,13 +1200,15 @@ impl Vm {
                 key_expr,
                 body,
             } => {
-                let list_val = self.eval_chunk(
+                let list_val = self.eval_chunk_with_demands(
                     instance_path,
                     &comp.name,
                     list_expr,
                     locals,
                     parent_events,
                     &mut dummy_cmds,
+                    Some(demands),
+                    node_path,
                 );
                 if let Value::List(items) = list_val {
                     for (idx, item) in items.into_iter().enumerate() {
@@ -1191,11 +1228,10 @@ impl Vm {
                                 .to_display_string()
                             })
                             .unwrap_or_else(|| idx.to_string());
-                        let child_inst_path = format!("{}/for:{}", instance_path, key_str);
                         let child_node_path = format!("{}/k:{}", node_path, key_str);
                         let mut rendered = self.render_nodes(
                             comp,
-                            &child_inst_path,
+                            instance_path,
                             &child_node_path,
                             body,
                             &sub_locals,
@@ -1213,13 +1249,15 @@ impl Vm {
                 then_branch,
                 else_branch,
             } => {
-                let cond_val = self.eval_chunk(
+                let cond_val = self.eval_chunk_with_demands(
                     instance_path,
                     &comp.name,
                     cond,
                     locals,
                     parent_events,
                     &mut dummy_cmds,
+                    Some(demands),
+                    node_path,
                 );
                 let (suffix, branch) = if cond_val.is_truthy() {
                     ("then", then_branch)
@@ -1247,7 +1285,7 @@ impl Vm {
                 children,
             } => {
                 if let Some(child_comp) = self.bundle.get_component(name).cloned() {
-                    let child_path = format!("{}/{}#{}", instance_path, name, sibling_idx);
+                    let child_path = format!("{}/{}#{}", node_path, name, sibling_idx);
                     let mut child_locals = BTreeMap::new();
                     for prop_decl in &child_comp.properties {
                         if let Some(def) = &prop_decl.default {
@@ -1263,17 +1301,27 @@ impl Vm {
                         }
                     }
                     for (pname, pchunk) in props {
-                        let v = self.eval_chunk(
+                        let prop_site = format!("{}/prop:{}", node_path, pname);
+                        let v = self.eval_chunk_with_demands(
                             instance_path,
                             &comp.name,
                             pchunk,
                             locals,
                             parent_events,
                             &mut dummy_cmds,
+                            Some(demands),
+                            &prop_site,
                         );
                         child_locals.insert(pname.clone(), v);
                     }
                     self.ensure_instance_state(&child_comp, &child_path, &child_locals);
+                    self.eval_derived_signals(
+                        &child_comp,
+                        &child_path,
+                        &mut child_locals,
+                        parent_events,
+                        demands,
+                    );
 
                     let mut child_parent_events = BTreeMap::new();
                     for ev in events {
@@ -1362,13 +1410,16 @@ impl Vm {
                             }
                         }
                         for (pname, pchunk) in props {
-                            let v = self.eval_chunk(
+                            let prop_site = format!("{}/wprop:{}", node_path, pname);
+                            let v = self.eval_chunk_with_demands(
                                 instance_path,
                                 &comp.name,
                                 pchunk,
                                 locals,
                                 parent_events,
                                 &mut dummy_cmds,
+                                Some(demands),
+                                &prop_site,
                             );
                             rendered_attrs.insert(pname.clone(), v.to_display_string());
                             rendered_props.insert(pname.clone(), v);
@@ -1502,6 +1553,30 @@ impl Vm {
         parent_events: &BTreeMap<String, Box<BoundHandler>>,
         commands: &mut Vec<CommandInvoke>,
     ) -> Value {
+        self.eval_chunk_with_demands(
+            instance_path,
+            comp_name,
+            chunk,
+            locals,
+            parent_events,
+            commands,
+            None,
+            instance_path,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_chunk_with_demands(
+        &mut self,
+        instance_path: &str,
+        comp_name: &str,
+        chunk: &Chunk,
+        locals: &BTreeMap<String, Value>,
+        parent_events: &BTreeMap<String, Box<BoundHandler>>,
+        commands: &mut Vec<CommandInvoke>,
+        mut demands: Option<&mut BTreeMap<String, ActiveDemand>>,
+        eval_site: &str,
+    ) -> Value {
         let mut stack: Vec<Value> = Vec::new();
         let mut mut_locals = locals.clone();
         let mut ip = 0usize;
@@ -1527,6 +1602,8 @@ impl Vm {
                                 .any(|e| e.variants.iter().any(|v| v == name))
                             {
                                 Value::String(name.clone())
+                            } else if name == "Idle" {
+                                Value::Signal(SignalRef::CommandIdle)
                             } else {
                                 Value::Null
                             }
@@ -1545,9 +1622,42 @@ impl Vm {
                         .insert(name.clone(), val.clone());
                     stack.push(val);
                 }
+                Op::StoreStateIndex(name) => {
+                    let val = stack.pop().unwrap_or(Value::Null);
+                    let key = stack.pop().unwrap_or(Value::Null);
+                    let entry = self
+                        .instance_state
+                        .entry(instance_path.to_string())
+                        .or_default()
+                        .entry(name.clone())
+                        .or_insert_with(|| Value::Map(BTreeMap::new()));
+                    match entry {
+                        Value::Map(map) => {
+                            map.insert(key.to_display_string(), val.clone());
+                        }
+                        Value::List(list) => {
+                            if let Value::Int(i) = key {
+                                if i >= 0 && (i as usize) < list.len() {
+                                    list[i as usize] = val.clone();
+                                }
+                            }
+                        }
+                        _ => {
+                            let mut map = BTreeMap::new();
+                            map.insert(key.to_display_string(), val.clone());
+                            *entry = Value::Map(map);
+                        }
+                    }
+                    stack.push(val);
+                }
                 Op::GetField(field) => {
                     let target = stack.pop().unwrap_or(Value::Null);
-                    stack.push(target.get_field(field));
+                    let res = if let Value::Signal(sref) = &target {
+                        self.eval_signal_field(sref, field)
+                    } else {
+                        target.get_field(field)
+                    };
+                    stack.push(res);
                 }
                 Op::Index => {
                     let idx = stack.pop().unwrap_or(Value::Null);
@@ -1802,8 +1912,7 @@ impl Vm {
                     }
                     let cmd_id = self.next_command_id;
                     self.next_command_id += 1;
-                    self.command_states
-                        .insert(format!("{}.{}", source, command), CommandState::Running);
+                    self.command_states.insert(cmd_id, CommandState::Running);
                     self.pending_commands.insert(
                         cmd_id,
                         PendingCommand {
@@ -1825,7 +1934,61 @@ impl Vm {
                         command: command.clone(),
                         args,
                     });
-                    stack.push(Value::Null);
+                    stack.push(Value::Signal(SignalRef::Command(cmd_id)));
+                }
+                Op::CreateDemand {
+                    source,
+                    query,
+                    arg_names,
+                    stream_ops,
+                } => {
+                    let n = arg_names.len();
+                    let start = stack.len().saturating_sub(n);
+                    let vals: Vec<Value> = stack.drain(start..).collect();
+                    let mut eval_args = BTreeMap::new();
+                    for (name, val) in arg_names.iter().zip(vals.into_iter()) {
+                        eval_args.insert(name.clone(), val);
+                    }
+                    let kind = self.demand_kind_for(source, query);
+                    let demand_id = make_demand_id(source, query, &eval_args);
+                    if let Some(dmap) = demands.as_deref_mut() {
+                        dmap.insert(
+                            demand_id.clone(),
+                            ActiveDemand {
+                                kind,
+                                source: source.clone(),
+                                query: query.clone(),
+                                args: eval_args,
+                            },
+                        );
+                    }
+                    let view_key = if !stream_ops.is_empty() {
+                        let vk = format!("{}|{}@{}", demand_id, eval_site, ip);
+                        self.stream_consumers
+                            .entry(demand_id.clone())
+                            .or_default()
+                            .push(StreamConsumer {
+                                view_key: vk.clone(),
+                                instance_path: instance_path.to_string(),
+                                comp_name: comp_name.to_string(),
+                                locals: mut_locals.clone(),
+                                ops: stream_ops.clone(),
+                            });
+                        if !self.stream_views.contains_key(&vk) {
+                            if let Some(QueryState::Ready(v)) =
+                                self.source_cache.get(&demand_id).cloned()
+                            {
+                                self.apply_stream_update(&demand_id, StreamDeliveryOp::Replace, &v);
+                            }
+                        }
+                        Some(vk)
+                    } else {
+                        None
+                    };
+                    stack.push(Value::Signal(SignalRef::Demand {
+                        demand_id,
+                        view_key,
+                    }));
                 }
                 Op::LoadRoutePath => {
                     stack.push(Value::String(self.route.path.clone()));
@@ -1848,6 +2011,90 @@ impl Vm {
         }
 
         stack.pop().unwrap_or(Value::Null)
+    }
+
+    /// Evaluates reactive inspection fields on `Value::Signal(...)`
+    /// (`.isIdle`, `.isRunning`, `.isSucceeded`, `.isFailed`, `.isPending`, `.isReady`, `.isStale`, `.value`, `.error`, `.state`).
+    fn eval_signal_field(&self, sref: &SignalRef, field: &str) -> Value {
+        match sref {
+            SignalRef::CommandIdle => match field {
+                "isIdle" => Value::Bool(true),
+                "isRunning" | "isSucceeded" | "isFailed" => Value::Bool(false),
+                "state" => Value::String("Idle".into()),
+                "value" | "error" => Value::Null,
+                _ => Value::Null,
+            },
+            SignalRef::Command(cmd_id) => {
+                let cstate = self
+                    .command_states
+                    .get(cmd_id)
+                    .cloned()
+                    .unwrap_or(CommandState::Idle);
+                match (cstate, field) {
+                    (CommandState::Idle, "isIdle") => Value::Bool(true),
+                    (CommandState::Running, "isRunning") => Value::Bool(true),
+                    (CommandState::Succeeded(_), "isSucceeded") => Value::Bool(true),
+                    (CommandState::Failed(_), "isFailed") => Value::Bool(true),
+                    (_, "isIdle" | "isRunning" | "isSucceeded" | "isFailed") => Value::Bool(false),
+                    (CommandState::Idle, "state") => Value::String("Idle".into()),
+                    (CommandState::Running, "state") => Value::String("Running".into()),
+                    (CommandState::Succeeded(_), "state") => Value::String("Succeeded".into()),
+                    (CommandState::Failed(_), "state") => Value::String("Failed".into()),
+                    (CommandState::Succeeded(v), "value") => v,
+                    (CommandState::Failed(e), "error") => e,
+                    _ => Value::Null,
+                }
+            }
+            SignalRef::Demand {
+                demand_id,
+                view_key,
+            } => {
+                let qstate = if let Some(vk) = view_key {
+                    self.stream_views
+                        .get(vk)
+                        .cloned()
+                        .unwrap_or(QueryState::Pending)
+                } else {
+                    self.source_cache
+                        .get(demand_id)
+                        .cloned()
+                        .unwrap_or(QueryState::Pending)
+                };
+                match (qstate, field) {
+                    (QueryState::Pending, "isPending") => Value::Bool(true),
+                    (QueryState::Ready(_), "isReady") => Value::Bool(true),
+                    (QueryState::Stale(_), "isStale") => Value::Bool(true),
+                    (QueryState::Failed(_), "isFailed") => Value::Bool(true),
+                    (_, "isPending" | "isReady" | "isStale" | "isFailed") => Value::Bool(false),
+                    (QueryState::Pending, "state") => Value::String("Pending".into()),
+                    (QueryState::Ready(_), "state") => Value::String("Ready".into()),
+                    (QueryState::Stale(_), "state") => Value::String("Stale".into()),
+                    (QueryState::Failed(_), "state") => Value::String("Failed".into()),
+                    (QueryState::Ready(v) | QueryState::Stale(v), "value") => v,
+                    (QueryState::Failed(e), "error") => e,
+                    _ => Value::Null,
+                }
+            }
+        }
+    }
+}
+
+fn collect_referenced_command_ids(val: &Value, out: &mut BTreeSet<u32>) {
+    match val {
+        Value::Signal(SignalRef::Command(id)) => {
+            out.insert(*id);
+        }
+        Value::List(items) => {
+            for item in items {
+                collect_referenced_command_ids(item, out);
+            }
+        }
+        Value::Map(map) => {
+            for v in map.values() {
+                collect_referenced_command_ids(v, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1901,6 +2148,25 @@ fn eval_builtin_method(recv: &Value, name: &str, args: &[Value]) -> Value {
         (Value::String(s), "trim") => Value::String(s.trim().to_string()),
         (Value::Float(f), "round") => Value::Int(f.round() as i64),
         (Value::Int(n), "round") => Value::Int(*n),
+        (Value::Map(m), "len" | "length") => Value::Int(m.len() as i64),
+        (Value::Map(m), "isEmpty") => Value::Bool(m.is_empty()),
+        (Value::Map(m), "has" | "contains") => {
+            let k = args.first().map(Value::to_display_string).unwrap_or_default();
+            Value::Bool(m.contains_key(&k))
+        }
+        (Value::Map(m), "set") => {
+            let mut next = m.clone();
+            let k = args.first().map(Value::to_display_string).unwrap_or_default();
+            let v = args.get(1).cloned().unwrap_or(Value::Null);
+            next.insert(k, v);
+            Value::Map(next)
+        }
+        (Value::Map(m), "remove") => {
+            let mut next = m.clone();
+            let k = args.first().map(Value::to_display_string).unwrap_or_default();
+            next.remove(&k);
+            Value::Map(next)
+        }
         (v, "toFixed") => {
             let digits = args
                 .first()

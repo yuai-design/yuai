@@ -2,7 +2,7 @@ use crate::value::Value;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const BUNDLE_VERSION: u16 = 6;
+pub const BUNDLE_VERSION: u16 = 7;
 
 /// Built-in portable UI primitive names (rendered natively by each Output Driver).
 pub const PORTABLE_PRIMITIVES: &[&str] = &[
@@ -216,6 +216,9 @@ pub struct ComponentDef {
     pub name: String,
     pub properties: Vec<StateDecl>,
     pub states: Vec<StateDecl>,
+    /// Derived reactive signals (`signal name => expr`), recomputed in declaration order per render.
+    #[serde(default)]
+    pub derived: Vec<StateDecl>,
     #[serde(default)]
     pub events: Vec<EventDecl>,
     #[serde(default)]
@@ -306,6 +309,7 @@ pub enum Op {
     LoadVar(String),
     StoreLocal(String),
     StoreState(String),
+    StoreStateIndex(String),
     GetField(String),
     Index,
     MakeList(usize),
@@ -353,6 +357,14 @@ pub enum Op {
         #[serde(default)]
         err_chunk: Option<Chunk>,
     },
+    /// First-class reactive query/stream demand signal (`Source.query(...)` / `Source.stream(...).window(N)`).
+    CreateDemand {
+        source: String,
+        query: String,
+        arg_names: Vec<String>,
+        #[serde(default)]
+        stream_ops: Vec<StreamOp>,
+    },
     LoadRoutePath,
     LoadRouteParam(String),
     Pop,
@@ -373,12 +385,16 @@ pub enum StreamOp {
     },
 }
 
-/// Pattern for general value/enum `when expr { ... }` matching.
+/// Pattern for general value / enum / Signal `when expr { ... }` matching.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ValuePattern {
     Wildcard,
     Literal(Value),
-    Variant(String),
+    Variant {
+        name: String,
+        #[serde(default)]
+        binding: Option<String>,
+    },
 }
 
 /// Compiled UI template tree.
@@ -408,16 +424,6 @@ pub enum UiNode {
         stale: Vec<UiNode>,
         ready_var: Option<String>,
         ready: Vec<UiNode>,
-    },
-    WhenCommand {
-        source: String,
-        command: String,
-        idle: Vec<UiNode>,
-        running: Vec<UiNode>,
-        succeeded_var: Option<String>,
-        succeeded: Vec<UiNode>,
-        failed_var: Option<String>,
-        failed: Vec<UiNode>,
     },
     WhenValue {
         expr: Chunk,

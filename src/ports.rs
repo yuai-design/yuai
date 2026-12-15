@@ -600,18 +600,6 @@ fn collect_ui_requires(bundle: &Bundle, nodes: &[crate::ir::UiNode], req: &mut B
                 collect_ui_requires(bundle, stale, req);
                 collect_ui_requires(bundle, ready, req);
             }
-            UiNode::WhenCommand {
-                idle,
-                running,
-                succeeded,
-                failed,
-                ..
-            } => {
-                collect_ui_requires(bundle, idle, req);
-                collect_ui_requires(bundle, running, req);
-                collect_ui_requires(bundle, succeeded, req);
-                collect_ui_requires(bundle, failed, req);
-            }
             UiNode::WhenValue { arms, .. } => {
                 for (_, body) in arms {
                     collect_ui_requires(bundle, body, req);
