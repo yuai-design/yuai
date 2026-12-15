@@ -1401,6 +1401,13 @@ impl<'a> Parser<'a> {
             let expr_src = &after[..end];
             let mut sub = Parser::new(expr_src);
             let mut sub_chunk = sub.parse_expr_chunk()?;
+            let offset = chunk.ops.len();
+            for op in &mut sub_chunk.ops {
+                match op {
+                    Op::Jump(target) | Op::JumpIfFalse(target) => *target += offset,
+                    _ => {}
+                }
+            }
             chunk.ops.append(&mut sub_chunk.ops);
             parts += 1;
             rest = &after[end + 1..];
