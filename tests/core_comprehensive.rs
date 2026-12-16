@@ -712,3 +712,45 @@ component CopyCard {
         "expected box-shadow diagnostic on tui, got {multi_diags:?}"
     );
 }
+
+#[test]
+fn bind_two_way_input_and_checkbox_sugar() {
+    let src = r##"
+component FormDemo {
+  signal name = "Aloha"
+  signal agreed = false
+
+  render {
+    <Column>
+      <Input bind={name} />
+      <Checkbox bind={agreed} />
+      <Text>"name:#{name}|agreed:#{agreed}"</Text>
+    </Column>
+  }
+}
+"##;
+    let bundle = compile(src).expect("compile bind sugar");
+    let (mut vm, _) = Vm::init(bundle, Route::default());
+    let h0 = html::render_nodes_html(&vm.rendered);
+    assert!(h0.contains("name:Aloha|agreed:false"), "{h0}");
+    assert!(h0.contains("value=\"Aloha\""), "{h0}");
+
+    let input_id = find_all_tag_ids(&vm.rendered, "Input")[0];
+    let check_id = find_all_tag_ids(&vm.rendered, "Checkbox")[0];
+
+    let _ = vm.dispatch(InputEvent::UserEvent {
+        node_id: input_id,
+        event: "input".into(),
+        payload: Value::String("Maui".into()),
+    });
+    let _ = vm.dispatch(InputEvent::UserEvent {
+        node_id: check_id,
+        event: "change".into(),
+        payload: Value::Bool(true),
+    });
+
+    let h1 = html::render_nodes_html(&vm.rendered);
+    assert!(h1.contains("name:Maui|agreed:true"), "{h1}");
+    assert!(h1.contains("value=\"Maui\""), "{h1}");
+    assert!(h1.contains("checked"), "{h1}");
+}

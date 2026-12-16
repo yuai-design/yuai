@@ -42,14 +42,19 @@ pub fn run_dev_server(
         last_error: None,
     }));
 
-    // Background file watcher with state-preserving hot reload
+    // Background directory watcher with state-preserving hot reload
     let watch_state = Arc::clone(&shared);
     let watch_path = input.clone();
     std::thread::spawn(move || {
-        let mut last_mtime = file_mtime(&watch_path);
+        let watch_dir = watch_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let mut last_mtime = latest_yuai_mtime(&watch_dir, &watch_path);
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            let mtime = file_mtime(&watch_path);
+            let mtime = latest_yuai_mtime(&watch_dir, &watch_path);
             if mtime != last_mtime {
                 last_mtime = mtime;
                 match compiler::compile_file(&watch_path) {
@@ -233,4 +238,30 @@ fn resolve_fixtures(
 
 fn file_mtime(path: &PathBuf) -> Option<SystemTime> {
     fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+fn latest_yuai_mtime(dir: &PathBuf, entry: &PathBuf) -> Option<SystemTime> {
+    let mut latest = file_mtime(entry);
+    fn walk(d: &std::path::Path, latest: &mut Option<SystemTime>) {
+        let Ok(entries) = fs::read_dir(d) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if !name.starts_with('.') && name != "target" && name != "node_modules" {
+                    walk(&p, latest);
+                }
+            } else if p.extension().and_then(|s| s.to_str()) == Some("yuai") {
+                if let Some(m) = fs::metadata(&p).ok().and_then(|md| md.modified().ok()) {
+                    if latest.map_or(true, |cur| m > cur) {
+                        *latest = Some(m);
+                    }
+                }
+            }
+        }
+    }
+    walk(dir, &mut latest);
+    latest
 }

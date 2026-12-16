@@ -27,7 +27,10 @@ pub fn run_stdio(default_targets: Vec<String>) -> io::Result<()> {
                             "capabilities": {
                                 "textDocumentSync": 1,
                                 "hoverProvider": true,
-                                "codeActionProvider": true
+                                "codeActionProvider": true,
+                                "completionProvider": {
+                                    "triggerCharacters": [".", ":", "<"]
+                                }
                             },
                             "serverInfo": {
                                 "name": "yuai-lsp",
@@ -130,6 +133,22 @@ pub fn run_stdio(default_targets: Vec<String>) -> io::Result<()> {
                     write_lsp_message(
                         &mut writer,
                         &json!({ "jsonrpc": "2.0", "id": id, "result": hover }),
+                    )?;
+                }
+            }
+            "textDocument/completion" => {
+                if let Some(id) = id {
+                    let uri = msg
+                        .pointer("/params/textDocument/uri")
+                        .and_then(|u| u.as_str())
+                        .unwrap_or("");
+                    let items = docs
+                        .get(uri)
+                        .map(|text| completions_for_doc(text))
+                        .unwrap_or_else(default_keyword_completions);
+                    write_lsp_message(
+                        &mut writer,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": items }),
                     )?;
                 }
             }
@@ -311,6 +330,18 @@ fn hover_for_position(uri: &str, text: &str, line: usize, ch: usize) -> Option<J
         return Some(json!({ "contents": { "kind": "markdown", "value": md } }));
     }
 
+    if let Some(builtin_hover) = match word.as_str() {
+        "type" => Some("**`type`** — Declare a record (`type Todo { id: ID }`) or tagged union (`type LoadError = Offline | Http(code: Int)`)."),
+        "signal" => Some("**`signal`** — Reactive primitive: writable (`signal x = 0`), derived (`signal y => x * 2`), query/stream (`signal q => Src.query()`), or bound command (`signal cmd = Src.cmd`)."),
+        "render" => Some("**`render { ... }`** — Component view block returning the declarative UI tree."),
+        "Target" => Some("**`Target`** — Host target signal (`Target.port`, `Target.form`, `Target.scheme`, `Target.width`, `Target.supports(\"hover\")`)."),
+        "is" => Some("**`is`** — Variant check operator (`toggle is Running`, `items is Ready`, `err is Unauthorized`)."),
+        "bind" => Some("**`bind={signal}`** — Two-way input binding sugar (desugars to `value`/`checked` + `onInput`/`onChange`)."),
+        _ => None,
+    } {
+        return Some(json!({ "contents": { "kind": "markdown", "value": builtin_hover } }));
+    }
+
     if let Some(s) = bundle.schemas.iter().find(|s| s.name == word) {
         let fields = s
             .fields
@@ -319,7 +350,29 @@ fn hover_for_position(uri: &str, text: &str, line: usize, ch: usize) -> Option<J
             .collect::<Vec<_>>()
             .join("\n");
         return Some(json!({
-            "contents": { "kind": "markdown", "value": format!("```yuai\nschema {} {{\n{}\n}}\n```", s.name, fields) }
+            "contents": { "kind": "markdown", "value": format!("```yuai\ntype {} {{\n{}\n}}\n```", s.name, fields) }
+        }));
+    }
+    if let Some(en) = bundle.enums.iter().find(|e| e.name == word) {
+        let variants = en
+            .variants
+            .iter()
+            .map(|v| {
+                if let Some(fields) = en.variant_payloads.get(v) {
+                    let fs = fields
+                        .iter()
+                        .map(|f| format!("{}: {}", f.name, f.ty))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{}({})", v, fs)
+                } else {
+                    v.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        return Some(json!({
+            "contents": { "kind": "markdown", "value": format!("```yuai\ntype {} = {}\n```", en.name, variants) }
         }));
     }
     if let Some(src) = bundle.sources.iter().find(|s| s.name == word) {
@@ -341,16 +394,59 @@ fn hover_for_position(uri: &str, text: &str, line: usize, ch: usize) -> Option<J
             "contents": {
                 "kind": "markdown",
                 "value": format!(
-                    "**component `{}`**: {} properties, {} states, {} styles",
+                    "**component `{}`**: {} properties, {} signals, {} derived, {} styles",
                     comp.name,
                     comp.properties.len(),
                     comp.states.len(),
+                    comp.derived.len(),
                     comp.styles.len()
                 )
             }
         }));
     }
     None
+}
+
+fn default_keyword_completions() -> Vec<JsonValue> {
+    [
+        ("type", "Declare a record or tagged union"),
+        ("signal", "Declare a writable, derived, query, or bound-command signal"),
+        ("component", "Declare a UI component"),
+        ("render", "Component render block"),
+        ("module", "Declare a module (can hold shared signals and functions)"),
+        ("source", "Declare an external data source"),
+        ("target", "Declare a named Target predicate"),
+        ("Target", "Host target signal (port, form, scheme, width, supports)"),
+        ("when", "Pattern-match a signal, tagged union, or target"),
+        ("is", "Variant check operator"),
+        ("bind", "Two-way input binding sugar"),
+        ("test", "Declare an inline component or integration test"),
+    ]
+    .into_iter()
+    .map(|(label, detail)| json!({ "label": label, "kind": 14, "detail": detail }))
+    .collect()
+}
+
+fn completions_for_doc(text: &str) -> Vec<JsonValue> {
+    let mut items = default_keyword_completions();
+    if let Ok(bundle) = compiler::compile(text) {
+        for s in &bundle.schemas {
+            items.push(json!({ "label": s.name, "kind": 22, "detail": "type (record)" }));
+        }
+        for e in &bundle.enums {
+            items.push(json!({ "label": e.name, "kind": 13, "detail": "type (union)" }));
+        }
+        for src in &bundle.sources {
+            items.push(json!({ "label": src.name, "kind": 9, "detail": "source" }));
+        }
+        for st in &bundle.stores {
+            items.push(json!({ "label": st.name, "kind": 9, "detail": "module (signals)" }));
+        }
+        for c in &bundle.components {
+            items.push(json!({ "label": c.name, "kind": 7, "detail": "component" }));
+        }
+    }
+    items
 }
 
 fn extract_word_at(line: &str, ch: usize) -> Option<String> {

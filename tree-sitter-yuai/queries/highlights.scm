@@ -3,6 +3,7 @@
   "use"
   "module"
   "target"
+  "type"
   "schema"
   "enum"
   "source"

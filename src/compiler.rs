@@ -3603,7 +3603,32 @@ impl<'a> Parser<'a> {
             let attr_name = self.parse_attr_name()?;
             self.skip_ws();
 
-            if attr_name.starts_with("on")
+            if attr_name == "bind" && !is_component {
+                self.expect_str("=")?;
+                self.expect_str("{")?;
+                let var_name = self.parse_ident()?;
+                self.expect_str("}")?;
+                let is_bool_control = matches!(tag.as_str(), "Checkbox" | "Toggle");
+                let value_attr = if is_bool_control { "checked" } else { "value" };
+                let event_name = if is_bool_control || tag == "Select" {
+                    "change"
+                } else {
+                    "input"
+                };
+                attrs.push(AttrBinding {
+                    name: value_attr.to_string(),
+                    value: Chunk {
+                        ops: vec![Op::LoadVar(var_name.clone())],
+                    },
+                });
+                events.push(EventBinding {
+                    event: event_name.to_string(),
+                    params: vec!["event".to_string()],
+                    handler: Chunk {
+                        ops: vec![Op::LoadVar("event".to_string()), Op::StoreState(var_name)],
+                    },
+                });
+            } else if attr_name.starts_with("on")
                 && attr_name.len() > 2
                 && attr_name.chars().nth(2).unwrap().is_uppercase()
             {

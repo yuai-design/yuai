@@ -11,8 +11,10 @@ module.exports = grammar({
           $.use_declaration,
           $.module_declaration,
           $.target_declaration,
+          $.type_declaration,
           $.schema_declaration,
           $.enum_declaration,
+          $.signal_declaration,
           $.fun_declaration,
           $.widget_declaration,
           $.port_declaration,
@@ -36,8 +38,10 @@ module.exports = grammar({
             $.use_declaration,
             $.module_declaration,
             $.target_declaration,
+            $.type_declaration,
             $.schema_declaration,
             $.enum_declaration,
+            $.signal_declaration,
             $.fun_declaration,
             $.widget_declaration,
             $.port_declaration,
@@ -50,6 +54,22 @@ module.exports = grammar({
         ),
         "}",
       ),
+
+    type_declaration: ($) =>
+      choice(
+        seq("type", field("name", $.type_identifier), "{", repeat($.field_declaration), "}"),
+        seq(
+          "type",
+          field("name", $.type_identifier),
+          "=",
+          optional("|"),
+          $.union_variant,
+          repeat(seq("|", $.union_variant)),
+        ),
+      ),
+
+    union_variant: ($) =>
+      seq(field("name", $.type_identifier), optional($.param_list)),
 
     enum_declaration: ($) =>
       seq("enum", field("name", $.type_identifier), "{", commaSep($.type_identifier), "}"),
@@ -99,7 +119,7 @@ module.exports = grammar({
         "signal",
         field("name", $.identifier),
         optional(seq(":", $.type_expr)),
-        optional(seq("=", $.expression)),
+        optional(seq(choice("=", "=>"), $.expression)),
         optional(";"),
       ),
 
@@ -218,7 +238,7 @@ module.exports = grammar({
       seq(field("name", $.css_property), ":", field("value", /[^;{}]+/), optional(";")),
 
     render_function: ($) =>
-      seq("fun", "render", optional(seq("(", ")")), "{", repeat($.ui_node), "}"),
+      seq(optional("fun"), "render", optional(seq("(", ")")), "{", repeat($.ui_node), "}"),
 
     ui_node: ($) =>
       choice(

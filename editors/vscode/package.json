@@ -1,0 +1,28 @@
+{
+  "name": "yuai-vscode",
+  "displayName": "Yuai Language Support",
+  "description": "Syntax highlighting and LSP integration (`yuai lsp`) for Yuai (.yuai)",
+  "version": "0.1.0",
+  "publisher": "yuai-design",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "yuai",
+        "aliases": ["Yuai", "yuai"],
+        "extensions": [".yuai"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "yuai",
+        "scopeName": "source.yuai",
+        "path": "./syntaxes/yuai.tmLanguage.json"
+      }
+    ]
+  }
+}

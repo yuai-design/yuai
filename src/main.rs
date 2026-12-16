@@ -22,6 +22,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Scaffold a new runnable Yuai project
+    New {
+        /// Project directory name (e.g. "my-app")
+        name: PathBuf,
+        /// Backend source SDK language (rust, ts, elixir, ruby, python, go, php, dotnet, jvm, swift, crystal, cpp, zig)
+        #[arg(long, default_value = "rust")]
+        source: String,
+        /// Primary UI target (web, htmx, ratatui, gtk4, gpui, swiftui, compose, winui, garnet)
+        #[arg(long, default_value = "web")]
+        target: String,
+    },
     /// Compile a .yuai file into a .ybc bytecode bundle, .css stylesheet, and .manifest.json
     Compile {
         /// Input .yuai source file
@@ -178,6 +189,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::New {
+            name,
+            source,
+            target,
+        } => {
+            scaffold_project(&name, &source, &target)?;
+        }
         Commands::Compile {
             input,
             out_dir,
@@ -628,5 +646,97 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    Ok(())
+}
+
+fn scaffold_project(
+    dir: &Path,
+    source_lang: &str,
+    target_name: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let app_dir = dir.join("app");
+    fs::create_dir_all(&app_dir)?;
+
+    let project_name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("yuai-app");
+
+    let yuai_toml = format!(
+        "[project]\nname = \"{}\"\nentry = \"app/main.yuai\"\ntargets = [\"{}\"]\n",
+        project_name, target_name
+    );
+    fs::write(dir.join("yuai.toml"), yuai_toml)?;
+
+    let main_yuai = r##"type Note {
+  id: ID
+  text: String
+}
+
+source Notes {
+  query list() : List(Note)
+  command add(text: String) : Result(Note, String) invalidates [list]
+}
+
+component Main {
+  signal draft = ""
+  signal notes => Notes.list()
+  signal add = Notes.add
+
+  style page {
+    padding: 24px;
+    gap: 12px;
+    when target {
+      Target.scheme == "dark" => { color: #f5f2eb; }
+    }
+  }
+
+  render {
+    <Column::page>
+      <Heading>"Welcome to Yuai"</Heading>
+      <Row>
+        <Input bind={draft} placeholder="Add a note..." />
+        <Button
+          disabled={draft == "" || add is Running}
+          onClick={add(text: draft); draft = ""}
+        >
+          {if add is Running { "Saving..." } else { "Add" }}
+        </Button>
+      </Row>
+      {when notes {
+        Pending => <Text>"Loading notes..."</Text>
+        Ready(items) => {
+          for item of items key item.id {
+            <Text>"• #{item.text}"</Text>
+          }
+        }
+        Failed(err) => <Text>"Error: #{err}"</Text>
+      }}
+    </Column>
+  }
+
+  test "renders notes and submits bound draft" {
+    provide Notes.list() [{ id: "1", text: "Aloha" }]
+    expect <Text>"• Aloha"</Text>
+    send input("Ship Yuai") <Input />
+    send click() <Button>"Add"</Button>
+    expect <Button>"Saving..."</Button>
+  }
+}
+"##;
+    fs::write(app_dir.join("main.yuai"), main_yuai)?;
+
+    let readme = format!(
+        "# {project_name}\n\nScaffolded with `yuai new --source {source_lang} --target {target_name}`.\n\n## Quick start\n\n```bash\nyuai test app/main.yuai\nyuai dev app/main.yuai --port 3000\nyuai compile app/main.yuai\n```\n\nPair with:\n- Source SDK: `yuai-design/yuai-source-{source_lang}`\n- Target SDK: `yuai-design/yuai-target-{target_name}`\n- VM Continuity Bridge: `yuai-design/yuai-bridge` (`yuai-wire/v1`)\n"
+    );
+    fs::write(dir.join("README.md"), readme)?;
+
+    println!(
+        "Created Yuai project `{}` (source: {}, target: {})",
+        dir.display(),
+        source_lang,
+        target_name
+    );
+    println!("Next steps:\n  cd {}\n  yuai test app/main.yuai\n  yuai dev app/main.yuai", dir.display());
     Ok(())
 }

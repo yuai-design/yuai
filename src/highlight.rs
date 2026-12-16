@@ -43,6 +43,7 @@ const YUAI_KEYWORDS: &[&str] = &[
     "of",
     "in",
     "is",
+    "bind",
     "key",
     "if",
     "else",
