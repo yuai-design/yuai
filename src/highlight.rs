@@ -10,6 +10,7 @@ const YUAI_KEYWORDS: &[&str] = &[
     "use",
     "module",
     "target",
+    "type",
     "schema",
     "enum",
     "theme",

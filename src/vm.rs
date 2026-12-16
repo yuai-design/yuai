@@ -1457,16 +1457,28 @@ impl Vm {
                         match pat {
                             ValuePattern::Wildcard => true,
                             ValuePattern::Literal(lit) => &val == lit,
-                            ValuePattern::Variant { name, binding } => {
-                                if val.to_display_string() == *name {
+                            ValuePattern::Variant { name, binding } => match &val {
+                                Value::Map(m)
+                                    if matches!(
+                                        m.get("variant"),
+                                        Some(Value::String(v)) if v == name
+                                    ) =>
+                                {
+                                    if let Some(var) = binding {
+                                        let payload =
+                                            m.get("value").cloned().unwrap_or_else(|| val.clone());
+                                        sub_locals.insert(var.clone(), payload);
+                                    }
+                                    true
+                                }
+                                _ if val.to_display_string() == *name => {
                                     if let Some(var) = binding {
                                         sub_locals.insert(var.clone(), val.clone());
                                     }
                                     true
-                                } else {
-                                    false
                                 }
-                            }
+                                _ => false,
+                            },
                         }
                     };
                     if matched {

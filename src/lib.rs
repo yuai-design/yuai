@@ -2573,6 +2573,114 @@ component Bad {
         assert!(err.message.contains("cannot invoke bound command"), "{}", err.message);
     }
 
+    #[test]
+    fn streamlined_type_unions_target_expr_predicates_render_block_interp_elseif_and_utf8() {
+        let src = r##"
+target compact = Target.form == "mobile" || Target.width < 640
+
+type Item {
+  id: ID
+  label: String
+}
+
+type LoadError =
+  | Offline
+  | Unauthorized(reason: String)
+  | Http(code: Int, message: String)
+
+fun describeErr(e: LoadError) : String {
+  when e {
+    Offline => "offline"
+    Unauthorized(reason) => "unauth:#{reason}"
+    Http(info) => "http:#{info.code}:#{info.message}"
+  }
+}
+
+component Main {
+  signal step = 0
+  signal err: LoadError = Offline
+  signal compactNow => Target.form == "mobile" || Target.width < 640
+
+  style card {
+    padding: 12px;
+    when target {
+      Target.scheme == "dark" => { color: #ffffff; }
+    }
+  }
+
+  render {
+    <Column::card>
+      <Text>"Aloha — “#{compactNow ? "compact" : "wide"}” • #{describeErr(err)}"</Text>
+      <Text>{if err is Http { "is-http" } else if err is Unauthorized { "is-unauth" } else { "is-offline" }}</Text>
+      {if step == 0 {
+        <Text>"branch:zero"</Text>
+      } else if step == 1 {
+        <Text>"branch:one"</Text>
+      } else {
+        <Text>"branch:other"</Text>
+      }}
+      {when err {
+        Offline => <Text>"ui:offline"</Text>
+        Unauthorized(r) => <Text>"ui:unauth:#{r}"</Text>
+        Http(h) => <Text>"ui:http:#{h.code}:#{h.message}"</Text>
+      }}
+      <Button onClick={step = 1; err = Unauthorized("expired")}>"unauth"</Button>
+      <Button onClick={step = 2; err = Http(code: 503, message: "busy")}>"http"</Button>
+    </Column>
+  }
+}
+"##;
+
+        // Verify style scanner does not panic on UTF-8 punctuation (`—`, `“`, `”`, `•`)
+        let style_diags = ports::check_source(src, &["web".into()]).expect("check_source utf8");
+        assert!(style_diags.is_empty(), "unexpected style diags: {style_diags:?}");
+
+        let bundle = compile(src).expect("compile streamlined language");
+        assert!(bundle.schemas.iter().any(|s| s.name == "Item"));
+        assert!(bundle.enums.iter().any(|e| e.name == "LoadError" && e.variants.len() == 3));
+
+        let (mut vm, _) = Vm::init(bundle.clone(), Route::default());
+        let h0 = html::render_nodes_html(&vm.rendered);
+        assert!(h0.contains("Aloha — “wide” • offline"), "got: {h0}");
+        assert!(h0.contains("is-offline"), "got: {h0}");
+        assert!(h0.contains("branch:zero"), "got: {h0}");
+        assert!(h0.contains("ui:offline"), "got: {h0}");
+
+        let btns = find_all_tag_ids(&vm.rendered, "Button");
+        assert_eq!(btns.len(), 2);
+
+        // Click -> step = 1, err = Unauthorized("expired")
+        let _ = vm.dispatch(InputEvent::UserEvent {
+            node_id: btns[0],
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        let h1 = html::render_nodes_html(&vm.rendered);
+        assert!(h1.contains("Aloha — “wide” • unauth:expired"), "got: {h1}");
+        assert!(h1.contains("is-unauth"), "got: {h1}");
+        assert!(h1.contains("branch:one"), "got: {h1}");
+        assert!(h1.contains("ui:unauth:expired"), "got: {h1}");
+
+        // Click -> step = 2, err = Http(code: 503, message: "busy")
+        let _ = vm.dispatch(InputEvent::UserEvent {
+            node_id: btns[1],
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        let h2 = html::render_nodes_html(&vm.rendered);
+        assert!(h2.contains("Aloha — “wide” • http:503:busy"), "got: {h2}");
+        assert!(h2.contains("is-http"), "got: {h2}");
+        assert!(h2.contains("branch:other"), "got: {h2}");
+        assert!(h2.contains("ui:http:503:busy"), "got: {h2}");
+
+        // TargetChanged -> mobile updates nested-quote interpolated string!
+        let _ = vm.dispatch(InputEvent::TargetChanged {
+            target: Target::ios(),
+        });
+        let h3 = html::render_nodes_html(&vm.rendered);
+        assert!(h3.contains("Aloha — “compact” • http:503:busy"), "got: {h3}");
+    }
+
     fn find_all_tag_ids(nodes: &[RenderedNode], target: &str) -> Vec<u32> {
         let mut out = Vec::new();
         for n in nodes {

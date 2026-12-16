@@ -185,6 +185,8 @@ pub struct FieldDef {
 pub struct EnumDef {
     pub name: String,
     pub variants: Vec<String>,
+    #[serde(default)]
+    pub variant_payloads: BTreeMap<String, Vec<FieldDef>>,
 }
 
 /// Design system theme tokens with optional `when target` overrides (e.g. `scheme(dark)`).

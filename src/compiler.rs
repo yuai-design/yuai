@@ -1880,6 +1880,10 @@ impl<'a> Parser<'a> {
                     sub_modules.extend(nested);
                 }
                 "target" => targets.push(self.parse_target_def()?),
+                "type" => match self.parse_type_def()? {
+                    Ok(schema) => schemas.push(schema),
+                    Err(en) => enums.push(en),
+                },
                 "schema" => schemas.push(self.parse_schema()?),
                 "enum" => enums.push(self.parse_enum()?),
                 "theme" => themes.push(self.parse_theme_def()?),
@@ -2134,7 +2138,87 @@ impl<'a> Parser<'a> {
             let _ = self.consume_str(",");
             let _ = self.consume_str(";");
         }
-        Ok(EnumDef { name, variants })
+        Ok(EnumDef {
+            name,
+            variants,
+            variant_payloads: std::collections::BTreeMap::new(),
+        })
+    }
+
+    /// Unified `type` declaration:
+    /// - Record: `type Todo { id: ID, title: String }` -> `Ok(SchemaDef)`
+    /// - Union / Enum: `type LoadError = Offline | Unauthorized(reason: String)` -> `Err(EnumDef)`
+    fn parse_type_def(&mut self) -> Result<Result<SchemaDef, EnumDef>, CompileError> {
+        let name = self.parse_ident()?;
+        self.skip_ws();
+        if self.peek_ws_char() == Some('{') {
+            self.expect_str("{")?;
+            let mut fields = Vec::new();
+            loop {
+                self.skip_ws();
+                if self.consume_str("}") {
+                    break;
+                }
+                let fname = self.parse_ident()?;
+                self.expect_str(":")?;
+                let ty = self.parse_type_expr()?;
+                let _ = self.consume_str(",");
+                let _ = self.consume_str(";");
+                fields.push(FieldDef { name: fname, ty });
+            }
+            return Ok(Ok(SchemaDef { name, fields }));
+        }
+        self.expect_str("=")?;
+        let _ = self.consume_str("|");
+        let mut variants = Vec::new();
+        let mut variant_payloads = std::collections::BTreeMap::new();
+        loop {
+            let vname = self.parse_ident()?;
+            variants.push(vname.clone());
+            if self.consume_str("(") {
+                let mut fields = Vec::new();
+                let mut idx = 0usize;
+                loop {
+                    self.skip_ws();
+                    if self.consume_str(")") {
+                        break;
+                    }
+                    let save = (self.pos, self.line, self.col);
+                    let first = self.parse_ident()?;
+                    if self.consume_str(":") {
+                        let ty = self.parse_type_expr()?;
+                        fields.push(FieldDef { name: first, ty });
+                    } else {
+                        self.pos = save.0;
+                        self.line = save.1;
+                        self.col = save.2;
+                        let ty = self.parse_type_expr()?;
+                        let fname = if idx == 0 {
+                            "value".to_string()
+                        } else {
+                            format!("_{}", idx)
+                        };
+                        fields.push(FieldDef { name: fname, ty });
+                    }
+                    idx += 1;
+                    if !self.consume_str(",") {
+                        self.expect_str(")")?;
+                        break;
+                    }
+                }
+                if !fields.is_empty() {
+                    variant_payloads.insert(vname, fields);
+                }
+            }
+            if !self.consume_str("|") {
+                break;
+            }
+        }
+        Ok(Err(EnumDef {
+            name,
+            variants,
+            variant_payloads,
+        }))
     }
 
     fn parse_fun_def(&mut self) -> Result<FunDef, CompileError> {
@@ -2753,6 +2837,68 @@ impl<'a> Parser<'a> {
             return Ok(TargetPredicate::Any);
         }
         let ident = self.parse_ident()?;
+        if ident == "Target" && self.consume_str(".") {
+            let member = self.parse_ident()?;
+            return match member.as_str() {
+                "port" | "pack" | "form" | "scheme" => {
+                    let negated = if self.consume_str("==") {
+                        false
+                    } else if self.consume_str("!=") {
+                        true
+                    } else {
+                        return self.err(format!("expected '==' or '!=' after 'Target.{}'", member));
+                    };
+                    let val = if self.peek_ws_char() == Some('"') {
+                        self.parse_raw_string()?
+                    } else {
+                        self.parse_ident()?
+                    };
+                    let pred = match member.as_str() {
+                        "port" => TargetPredicate::Port(val),
+                        "pack" => TargetPredicate::Pack(val),
+                        "form" => TargetPredicate::Form(val),
+                        "scheme" => TargetPredicate::Scheme(val),
+                        _ => unreachable!(),
+                    };
+                    Ok(if negated {
+                        TargetPredicate::Not(Box::new(pred))
+                    } else {
+                        pred
+                    })
+                }
+                "supports" => {
+                    self.expect_str("(")?;
+                    let val = if self.peek_ws_char() == Some('"') {
+                        self.parse_raw_string()?
+                    } else {
+                        self.parse_ident()?
+                    };
+                    self.expect_str(")")?;
+                    Ok(TargetPredicate::Supports(val))
+                }
+                "width" => {
+                    if self.consume_str("<=") {
+                        let n = self.parse_u32_px()?;
+                        Ok(TargetPredicate::WidthLt(n.saturating_add(1)))
+                    } else if self.consume_str("<") {
+                        let n = self.parse_u32_px()?;
+                        Ok(TargetPredicate::WidthLt(n))
+                    } else if self.consume_str(">=") {
+                        let n = self.parse_u32_px()?;
+                        Ok(TargetPredicate::WidthGte(n))
+                    } else if self.consume_str(">") {
+                        let n = self.parse_u32_px()?;
+                        Ok(TargetPredicate::WidthGte(n.saturating_add(1)))
+                    } else {
+                        self.err("expected '<', '<=', '>', or '>=' after 'Target.width'")
+                    }
+                }
+                other => self.err(format!(
+                    "unknown Target predicate field '{}' (expected port, pack, form, scheme, width, or supports(...))",
+                    other
+                )),
+            };
+        }
         match ident.as_str() {
             "port" => {
                 self.expect_str("(")?;
@@ -2991,6 +3137,14 @@ impl<'a> Parser<'a> {
                 "style" => {
                     let style = self.parse_style(&name)?;
                     styles.push(style);
+                }
+                "render" => {
+                    if self.consume_str("(") {
+                        self.expect_str(")")?;
+                    }
+                    self.expect_str("{")?;
+                    render = self.parse_ui_nodes_until("}")?;
+                    self.expect_str("}")?;
                 }
                 "fun" => {
                     let save = (self.pos, self.line, self.col);
@@ -3993,15 +4147,9 @@ impl<'a> Parser<'a> {
                     chunk.ops[jmp_next] = Op::JumpIfFalse(next_ip);
                 }
                 ValuePattern::Variant { name, binding } => {
-                    // Matches either enum/string `tmp == name` OR Signal `tmp.state == name`
+                    // Matches enum/string, tagged union map, OR Signal via Op::IsVariant
                     chunk.ops.push(Op::LoadVar(tmp_name.clone()));
-                    chunk.ops.push(Op::PushConst(Value::String(name.clone())));
-                    chunk.ops.push(Op::Eq);
-                    chunk.ops.push(Op::LoadVar(tmp_name.clone()));
-                    chunk.ops.push(Op::GetField("state".into()));
-                    chunk.ops.push(Op::PushConst(Value::String(name.clone())));
-                    chunk.ops.push(Op::Eq);
-                    chunk.ops.push(Op::Or);
+                    chunk.ops.push(Op::IsVariant(name.clone()));
                     let jmp_next = chunk.ops.len();
                     chunk.ops.push(Op::JumpIfFalse(0));
                     if let Some(var) = binding {
@@ -4313,10 +4461,28 @@ impl<'a> Parser<'a> {
             let save = (self.pos, self.line, self.col);
             if let Ok(kw) = self.parse_ident() {
                 if kw == "else" {
-                    self.expect_str("{")?;
-                    let nodes = self.parse_ui_nodes_until("}")?;
-                    self.expect_str("}")?;
-                    nodes
+                    let save_if = (self.pos, self.line, self.col);
+                    if let Ok(next_kw) = self.parse_ident() {
+                        if next_kw == "if" {
+                            vec![self.parse_if_ui()?]
+                        } else {
+                            self.pos = save_if.0;
+                            self.line = save_if.1;
+                            self.col = save_if.2;
+                            self.expect_str("{")?;
+                            let nodes = self.parse_ui_nodes_until("}")?;
+                            self.expect_str("}")?;
+                            nodes
+                        }
+                    } else {
+                        self.pos = save_if.0;
+                        self.line = save_if.1;
+                        self.col = save_if.2;
+                        self.expect_str("{")?;
+                        let nodes = self.parse_ui_nodes_until("}")?;
+                        self.expect_str("}")?;
+                        nodes
+                    }
                 } else {
                     self.pos = save.0;
                     self.line = save.1;
@@ -4878,6 +5044,88 @@ impl<'a> Parser<'a> {
             "when" => self.compile_when_expr(chunk)?,
             _ => {
                 if self.peek_ws_char() == Some('(') {
+                    let is_upper = ident
+                        .chars()
+                        .next()
+                        .map(|c| c.is_uppercase())
+                        .unwrap_or(false);
+                    if is_upper {
+                        // Tagged union variant constructor: `Unauthorized("expired")` or `Http(code: 500, message: "boom")`
+                        let save_args = (self.pos, self.line, self.col);
+                        if let Ok(args) = self.parse_named_args() {
+                            if !args.is_empty() {
+                                chunk.ops.push(Op::PushConst(Value::String("variant".into())));
+                                chunk.ops.push(Op::PushConst(Value::String(ident)));
+                                chunk.ops.push(Op::PushConst(Value::String("value".into())));
+                                let n = args.len();
+                                for (k, mut arg_chunk) in args {
+                                    chunk.ops.push(Op::PushConst(Value::String(k)));
+                                    let offset = chunk.ops.len();
+                                    for op in &mut arg_chunk.ops {
+                                        match op {
+                                            Op::Jump(t) | Op::JumpIfFalse(t) => *t += offset,
+                                            _ => {}
+                                        }
+                                    }
+                                    chunk.ops.append(&mut arg_chunk.ops);
+                                }
+                                chunk.ops.push(Op::MakeMap(n));
+                                chunk.ops.push(Op::MakeMap(2));
+                                return Ok(());
+                            }
+                        }
+                        self.pos = save_args.0;
+                        self.line = save_args.1;
+                        self.col = save_args.2;
+                        self.expect_str("(")?;
+                        let mut arg_chunks = Vec::new();
+                        loop {
+                            self.skip_ws();
+                            if self.consume_str(")") {
+                                break;
+                            }
+                            let mut ac = Chunk::default();
+                            self.compile_ternary(&mut ac)?;
+                            arg_chunks.push(ac);
+                            if !self.consume_str(",") {
+                                self.expect_str(")")?;
+                                break;
+                            }
+                        }
+                        if arg_chunks.is_empty() {
+                            chunk.ops.push(Op::PushConst(Value::String(ident)));
+                        } else {
+                            chunk.ops.push(Op::PushConst(Value::String("variant".into())));
+                            chunk.ops.push(Op::PushConst(Value::String(ident)));
+                            chunk.ops.push(Op::PushConst(Value::String("value".into())));
+                            if arg_chunks.len() == 1 {
+                                let mut ac = arg_chunks.remove(0);
+                                let offset = chunk.ops.len();
+                                for op in &mut ac.ops {
+                                    match op {
+                                        Op::Jump(t) | Op::JumpIfFalse(t) => *t += offset,
+                                        _ => {}
+                                    }
+                                }
+                                chunk.ops.append(&mut ac.ops);
+                            } else {
+                                let n = arg_chunks.len();
+                                for mut ac in arg_chunks {
+                                    let offset = chunk.ops.len();
+                                    for op in &mut ac.ops {
+                                        match op {
+                                            Op::Jump(t) | Op::JumpIfFalse(t) => *t += offset,
+                                            _ => {}
+                                        }
+                                    }
+                                    chunk.ops.append(&mut ac.ops);
+                                }
+                                chunk.ops.push(Op::MakeList(n));
+                            }
+                            chunk.ops.push(Op::MakeMap(2));
+                        }
+                        return Ok(());
+                    }
                     let save_args = (self.pos, self.line, self.col);
                     if let Ok(args) = self.parse_named_args() {
                         if !args.is_empty() {
@@ -5014,8 +5262,84 @@ impl<'a> Parser<'a> {
         self.err("unterminated string literal")
     }
 
+    fn parse_interpolated_raw_string(&mut self) -> Result<String, CompileError> {
+        self.expect_str("\"")?;
+        let mut out = String::new();
+        let mut interp_depth = 0usize;
+        let mut inner_str = false;
+        while let Some(c) = self.advance() {
+            if interp_depth > 0 {
+                if inner_str {
+                    if c == '\\' {
+                        if let Some(esc) = self.advance() {
+                            if esc == '"' {
+                                // Support legacy `\"...\"` inside `#{...}`
+                                inner_str = false;
+                                out.push('"');
+                            } else {
+                                out.push('\\');
+                                out.push(esc);
+                            }
+                        }
+                    } else {
+                        out.push(c);
+                        if c == '"' {
+                            inner_str = false;
+                        }
+                    }
+                } else {
+                    match c {
+                        '\\' if self.peek() == Some('"') => {
+                            self.advance();
+                            inner_str = true;
+                            out.push('"');
+                        }
+                        '"' => {
+                            inner_str = true;
+                            out.push(c);
+                        }
+                        '{' => {
+                            interp_depth += 1;
+                            out.push(c);
+                        }
+                        '}' => {
+                            interp_depth -= 1;
+                            out.push(c);
+                        }
+                        other => out.push(other),
+                    }
+                }
+                continue;
+            }
+            match c {
+                '"' => return Ok(out),
+                '#' if self.peek() == Some('{') => {
+                    self.advance();
+                    interp_depth = 1;
+                    out.push_str("#{");
+                }
+                '\\' => {
+                    let esc = self.advance().ok_or_else(|| CompileError {
+                        message: "unterminated string escape".into(),
+                        line: self.line,
+                        col: self.col,
+                    })?;
+                    match esc {
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        other => out.push(other),
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        self.err("unterminated string literal")
+    }
+
     fn parse_string_expr_chunk(&mut self) -> Result<Chunk, CompileError> {
-        let raw = self.parse_raw_string()?;
+        let raw = self.parse_interpolated_raw_string()?;
         self.compile_interpolated_string(&raw)
     }
 
@@ -5036,7 +5360,36 @@ impl<'a> Parser<'a> {
                 parts += 1;
             }
             let after = &rest[start + 2..];
-            let end = after.find('}').ok_or_else(|| CompileError {
+            // Balance nested `{...}` and `"..."` inside `#{...}`
+            let mut depth = 1usize;
+            let mut in_str = false;
+            let mut escaped = false;
+            let mut end_idx = None;
+            for (idx, ch) in after.char_indices() {
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                } else {
+                    match ch {
+                        '"' => in_str = true,
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end_idx = Some(idx);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let end = end_idx.ok_or_else(|| CompileError {
                 message: "unterminated string interpolation '#{...}'".into(),
                 line: self.line,
                 col: self.col,

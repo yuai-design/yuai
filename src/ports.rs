@@ -1776,7 +1776,7 @@ fn scan_style_blocks(src: &str) -> Vec<ScannedStyleBlock> {
 
     while i < bytes.len() {
         // Look for `style <ident>` at word boundary
-        if src[i..].starts_with("style")
+        if bytes[i..].starts_with(b"style")
             && (i == 0 || !is_ident_char(bytes[i - 1]))
             && i + 5 < bytes.len()
             && bytes[i + 5].is_ascii_whitespace()
@@ -1836,7 +1836,7 @@ fn parse_scanned_style_body(src: &str, body_start: usize, body_end: usize) -> Sc
             found_indent = true;
         }
 
-        if src[i..body_end].starts_with("when")
+        if src.as_bytes()[i..body_end].starts_with(b"when")
             && i + 4 < body_end
             && src.as_bytes()[i + 4].is_ascii_whitespace()
         {
@@ -1858,7 +1858,7 @@ fn parse_scanned_style_body(src: &str, body_start: usize, body_end: usize) -> Sc
                             if k >= when_end {
                                 break;
                             }
-                            while k + 1 < when_end && &src[k..k + 2] != "=>" {
+                            while k + 1 < when_end && &src.as_bytes()[k..k + 2] != b"=>" {
                                 k += 1;
                             }
                             if k + 2 <= when_end {
@@ -1884,7 +1884,7 @@ fn parse_scanned_style_body(src: &str, body_start: usize, body_end: usize) -> Sc
                             break;
                         }
                         let pred_start = k;
-                        while k + 1 < when_end && &src[k..k + 2] != "=>" {
+                        while k + 1 < when_end && &src.as_bytes()[k..k + 2] != b"=>" {
                             k += 1;
                         }
                         let pred_src = src[pred_start..k].trim().to_string();
