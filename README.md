@@ -1,8 +1,10 @@
 # Yuai
 
-A meta language for UI and a tiny, deterministic bytecode VM (`BUNDLE_VERSION = 11`) with explicit input/output ports.
+A meta language for UI powered by a tiny, portable, deterministic bytecode VM (`BUNDLE_VERSION = 11`) with explicit input/output ports.
 
-Core `yuai` is **completely language- and renderer-agnostic**—it has zero awareness of HTTP, databases, the DOM, or host/target frameworks. It compiles `.yuai` source files into compact `.ybc` bytecode bundles (or lossless JSON via `yuai to-json`), emits a structured Contract Spec JSON (`yuai spec`), runs external source codegen plugins (`yuai codegen --plugin <cmd>`), and validates direct native platform components and typed per-component style schemas (`E0101`–`E0106`).
+Because the VM has zero I/O or platform coupling, **where your UI executes is completely decoupled from where it renders**. That makes **server-side rendering (SSR) trivial**—not just for HTML/Wasm on the web, but for **server-driven native mobile & desktop UIs** too. Run the exact same `.ybc` bundle inside an on-device kernel (iOS SwiftUI, Android Compose, macOS, GTK4, WinUI 3, GPUI, Garnet, Ratatui, or Browser Wasm) **or** inside a server-hosted kernel streaming uniform UI patches to thin client shells—and move state between them with `.ysnap` snapshots.
+
+Core `yuai` is **completely language- and renderer-agnostic**. It compiles `.yuai` files into compact `.ybc` bytecode bundles (or lossless JSON via `yuai to-json`), emits a structured Contract Spec JSON (`yuai spec`), runs external source codegen plugins (`yuai codegen --plugin <cmd>`), and validates direct native platform components and typed per-component style schemas (`E0101`–`E0106`).
 
 ## Ecosystem
 

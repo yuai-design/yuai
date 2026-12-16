@@ -49,12 +49,12 @@ dispatch(vm, InputEvent)     -> OutputBatch
 snapshot(vm)                 -> Bytes (.ysnap, optional HMAC-SHA256 signing)
 ```
 
-### Execution Modes Supported by One ABI
-1. **Static SSR**: Host calls `init`, resolves `demands` in parallel, feeds `DataResult`s via `dispatch`, renders HTML + embeds serialized `.ysnap` snapshot (`yuai build-static`).
-2. **Stateless Server Deltas**: Host receives `(signed_snapshot, UserEvent)`, verifies and calls `restore` → `dispatch` → returns `(new_snapshot, patches)`.
-3. **Stateful Server Live**: Host keeps the VM alive in memory per WebSocket/SSE connection.
-4. **Browser Hydration / Takeover**: Browser boots `yuai_bg.wasm`, calls `restore(bundle, embedded_snapshot)`, and binds DOM events locally—zero re-render, zero double-fetch.
-5. **Native Desktop / Mobile / TUI**: Native target drivers (`yuai-target-swiftui`, `yuai-target-compose`, `yuai-target-gtk4`, `yuai-target-winui`, `yuai-target-gpui`, `yuai-target-garnet`, `yuai-target-ratatui`) drive the same `.ybc` bundle directly via Rust or C ABI (`libyuai`).
+### Execution Modes Supported by One ABI (On-Device & Server-Hosted)
+Because the VM speaks one uniform patch/event protocol, **server-side rendering (SSR) and server-driven native UI (SDUI)** fall out directly from the architecture—allowing both web and mobile/desktop apps to run UI construction uniformly wherever it makes the most sense:
+1. **Static & Streaming Web SSR**: Server runs the VM beside your database, resolves `demands` in parallel, feeds `DataResult`s via `dispatch`, and emits SEO-ready HTML + an optional `.ysnap` snapshot (`yuai build-static`).
+2. **Server-Hosted Kernel → Thin Web / Mobile / Desktop Shell (SDUI)**: Server hosts the VM (stateless via signed `.ysnap` or stateful per WebSocket/gRPC stream) and streams uniform UI patches to a thin browser DOM kernel or thin native SwiftUI / Jetpack Compose / GTK4 / WinUI shell—updating native mobile UIs uniformly from the server without app-store rebuilds.
+3. **Browser Wasm Hydration / Takeover**: Browser boots `yuai_bg.wasm`, calls `restore(bundle, embedded_snapshot)`, and binds DOM events locally—zero re-render, zero double-fetch.
+4. **On-Device Native Kernel**: Native target drivers (`yuai-target-swiftui`, `yuai-target-compose`, `yuai-target-gtk4`, `yuai-target-winui`, `yuai-target-gpui`, `yuai-target-garnet`, `yuai-target-ratatui`) execute the exact same `.ybc` bundle locally via Rust or C ABI (`libyuai`) for offline-first, zero-latency native rendering—and can seamlessly consume server-hydrated `.ysnap` snapshots.
 
 ## 5. Language Constructs
 
