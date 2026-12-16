@@ -10,6 +10,13 @@ pub enum SignalRef {
     Command(u32),
     /// Constant idle command signal (default before first invocation, or after resetting to `Idle`).
     CommandIdle,
+    /// Scoped bound command signal (`signal toggle = DemoTodos.toggle`), callable as `toggle(id: ...)`.
+    BoundCommand {
+        source: String,
+        command: String,
+        #[serde(default)]
+        last_id: Option<u32>,
+    },
     /// Query or stream demand signal backed by `source_cache[demand_id]` or `stream_views[view_key]`.
     Demand {
         demand_id: String,
@@ -49,6 +56,7 @@ impl Value {
             Value::Bytes(b) => !b.is_empty(),
             Value::Handle { .. } => true,
             Value::Signal(SignalRef::CommandIdle) => false,
+            Value::Signal(SignalRef::BoundCommand { last_id: None, .. }) => false,
             Value::Signal(_) => true,
             Value::List(l) => !l.is_empty(),
             Value::Map(m) => !m.is_empty(),
@@ -73,6 +81,10 @@ impl Value {
             Value::Bytes(b) => format!("<bytes:{}>", b.len()),
             Value::Handle { kind, id, version } => format!("<handle:{}#{}@{}>", kind, id, version),
             Value::Signal(SignalRef::CommandIdle) => "Idle".to_string(),
+            Value::Signal(SignalRef::BoundCommand { last_id: None, .. }) => "Idle".to_string(),
+            Value::Signal(SignalRef::BoundCommand { last_id: Some(id), .. }) => {
+                format!("<signal:command#{}>", id)
+            }
             Value::Signal(SignalRef::Command(id)) => format!("<signal:command#{}>", id),
             Value::Signal(SignalRef::Demand { demand_id, .. }) => {
                 format!("<signal:demand:{}>", demand_id)
@@ -182,6 +194,19 @@ impl Value {
                 if let Some(skind) = obj.get("$signal").and_then(|v| v.as_str()) {
                     return match skind {
                         "command_idle" => Value::Signal(SignalRef::CommandIdle),
+                        "bound_command" => Value::Signal(SignalRef::BoundCommand {
+                            source: obj
+                                .get("source")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            command: obj
+                                .get("command")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            last_id: obj.get("last_id").and_then(|v| v.as_u64()).map(|n| n as u32),
+                        }),
                         "command" => Value::Signal(SignalRef::Command(
                             obj.get("id").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
                         )),
@@ -225,6 +250,16 @@ impl Value {
             }),
             Value::Signal(SignalRef::CommandIdle) => serde_json::json!({
                 "$signal": "command_idle",
+            }),
+            Value::Signal(SignalRef::BoundCommand {
+                source,
+                command,
+                last_id,
+            }) => serde_json::json!({
+                "$signal": "bound_command",
+                "source": source,
+                "command": command,
+                "last_id": last_id,
             }),
             Value::Signal(SignalRef::Command(id)) => serde_json::json!({
                 "$signal": "command",

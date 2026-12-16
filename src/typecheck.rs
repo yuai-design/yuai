@@ -626,6 +626,12 @@ fn check_init_chunk(
                     owner, source, command, state_name
                 ),
             }),
+            Op::CallBoundCommand { var, .. } => errors.push(TypeError {
+                message: format!(
+                    "`{}` cannot invoke bound command `{}` in initializer of `{}`",
+                    owner, var, state_name
+                ),
+            }),
             Op::CreateDemand { source, query, .. } => errors.push(TypeError {
                 message: format!(
                     "signal `{}` in `{}` uses `=` (one-time state), but `{}.{}` is a reactive source; use `signal {} => {}.{}(...)` instead",
@@ -660,6 +666,18 @@ fn check_render_chunk(
                 message: format!(
                     "`{}` cannot invoke command `{}.{}` during render (move it into an event handler)",
                     owner, source, command
+                ),
+            }),
+            Op::BindCommand { source, command } => errors.push(TypeError {
+                message: format!(
+                    "`{}` cannot observe command `{}.{}` directly during render — bind it to a signal (`signal cmd = {}.{}`) instead",
+                    owner, source, command, source, command
+                ),
+            }),
+            Op::CallBoundCommand { var, .. } => errors.push(TypeError {
+                message: format!(
+                    "`{}` cannot invoke bound command `{}` during render (move it into an event handler)",
+                    owner, var
                 ),
             }),
             Op::StoreState(var) | Op::StoreStateIndex(var) => errors.push(TypeError {
@@ -751,6 +769,15 @@ fn check_pure_function(
                     "pure function `{}` cannot invoke command `{}.{}`",
                     name, source, command
                 ),
+            }),
+            Op::BindCommand { source, command } => errors.push(TypeError {
+                message: format!(
+                    "pure function `{}` cannot bind command `{}.{}`",
+                    name, source, command
+                ),
+            }),
+            Op::CallBoundCommand { var, .. } => errors.push(TypeError {
+                message: format!("pure function `{}` cannot invoke bound command `{}`", name, var),
             }),
             Op::CreateDemand { source, query, .. } => errors.push(TypeError {
                 message: format!(
@@ -988,6 +1015,14 @@ fn check_expr_fields_and_calls(
                 let _ = stack.pop();
                 stack.push(Some("Bool".into()));
             }
+            Op::IsVariant(_) | Op::TargetSupports => {
+                let _ = stack.pop();
+                stack.push(Some("Bool".into()));
+            }
+            Op::LoadTargetField(field) => {
+                let ty = if field == "width" { "Int" } else { "String" };
+                stack.push(Some(ty.into()));
+            }
             Op::GetField(field) => {
                 let target_ty = stack.pop().flatten();
                 let mut result_ty = None;
@@ -1141,6 +1176,21 @@ fn check_expr_fields_and_calls(
                     .and_then(|s| s.commands.iter().find(|c| c.name == *command))
                     .map(|c| format!("Signal(CommandState({}))", c.return_ty));
                 stack.push(ty);
+            }
+            Op::BindCommand { source, command } => {
+                let ty = bundle
+                    .sources
+                    .iter()
+                    .find(|s| s.name == *source)
+                    .and_then(|s| s.commands.iter().find(|c| c.name == *command))
+                    .map(|c| format!("Signal(CommandState({}))", c.return_ty));
+                stack.push(ty);
+            }
+            Op::CallBoundCommand { arg_names, .. } => {
+                for _ in 0..arg_names.len() {
+                    let _ = stack.pop();
+                }
+                stack.push(None);
             }
             Op::CreateDemand {
                 source,

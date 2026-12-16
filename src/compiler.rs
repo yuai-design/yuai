@@ -65,6 +65,8 @@ struct ParsedModule {
     themes: Vec<ThemeDef>,
     styles: Vec<StyleDef>,
     stores: Vec<StoreDef>,
+    signals: Vec<StateDecl>,
+    derived_signals: Vec<StateDecl>,
     functions: Vec<FunDef>,
     widgets: Vec<WidgetDef>,
     ports: Vec<PortDef>,
@@ -431,6 +433,25 @@ fn compile_parsed_modules(
             global_symbols.insert(qualify(&st.name));
             ns_members.entry(pm.namespace.clone()).or_default().push(st.name.clone());
         }
+        if !pm.signals.is_empty() || !pm.derived_signals.is_empty() {
+            let store_name = if pm.namespace.is_empty() {
+                "App".to_string()
+            } else {
+                pm.namespace.clone()
+            };
+            global_symbols.insert(store_name.clone());
+            if let Some((parent_ns, short)) = store_name.rsplit_once("::") {
+                let members = ns_members.entry(parent_ns.to_string()).or_default();
+                if !members.iter().any(|m| m == short) {
+                    members.push(short.to_string());
+                }
+            } else {
+                let members = ns_members.entry(String::new()).or_default();
+                if !members.iter().any(|m| m == &store_name) {
+                    members.push(store_name);
+                }
+            }
+        }
         for f in &pm.functions {
             global_symbols.insert(qualify(&f.name));
             ns_members.entry(pm.namespace.clone()).or_default().push(f.name.clone());
@@ -593,10 +614,38 @@ fn compile_parsed_modules(
             }
             merged_stores.push(st);
         }
-        for mut f in pm.functions {
-            f.name = qualify_own(&f.name);
-            resolve_chunk_scopes(&mut f.body, &scope);
-            merged_functions.push(f);
+        if !pm.signals.is_empty() || !pm.derived_signals.is_empty() {
+            let store_name = if pm.namespace.is_empty() {
+                "App".to_string()
+            } else {
+                pm.namespace.clone()
+            };
+            let mut st = StoreDef {
+                name: store_name,
+                signals: pm.signals,
+                derived: pm.derived_signals,
+                actions: pm.functions,
+            };
+            for sig in &mut st.signals {
+                if let Some(d) = &mut sig.default {
+                    resolve_chunk_scopes(d, &scope);
+                }
+            }
+            for d in &mut st.derived {
+                if let Some(expr) = &mut d.default {
+                    resolve_chunk_scopes(expr, &scope);
+                }
+            }
+            for a in &mut st.actions {
+                resolve_chunk_scopes(&mut a.body, &scope);
+            }
+            merged_stores.push(st);
+        } else {
+            for mut f in pm.functions {
+                f.name = qualify_own(&f.name);
+                resolve_chunk_scopes(&mut f.body, &scope);
+                merged_functions.push(f);
+            }
         }
         for mut w in pm.widgets {
             w.name = qualify_own(&w.name);
@@ -781,6 +830,11 @@ fn resolve_source_calls(bundle: &mut Bundle) {
                 .map(move |q| (s.name.clone(), q.name.clone()))
         })
         .collect();
+    let command_members: BTreeSet<(String, String)> = bundle
+        .sources
+        .iter()
+        .flat_map(|s| s.commands.iter().map(move |c| (s.name.clone(), c.name.clone())))
+        .collect();
     let store_names: BTreeSet<String> = bundle.stores.iter().map(|s| s.name.clone()).collect();
     let store_actions: BTreeSet<(String, String)> = bundle
         .stores
@@ -791,76 +845,161 @@ fn resolve_source_calls(bundle: &mut Bundle) {
     for st in &mut bundle.stores {
         for sig in &mut st.signals {
             if let Some(ch) = &mut sig.default {
-                resolve_chunk_source_calls(ch, &demand_members, &store_names, &store_actions);
+                resolve_chunk_source_calls(
+                    ch,
+                    &demand_members,
+                    &command_members,
+                    &store_names,
+                    &store_actions,
+                );
             }
         }
         for d in &mut st.derived {
             if let Some(ch) = &mut d.default {
-                resolve_chunk_source_calls(ch, &demand_members, &store_names, &store_actions);
+                resolve_chunk_source_calls(
+                    ch,
+                    &demand_members,
+                    &command_members,
+                    &store_names,
+                    &store_actions,
+                );
             }
         }
         for a in &mut st.actions {
-            resolve_chunk_source_calls(&mut a.body, &demand_members, &store_names, &store_actions);
+            resolve_chunk_source_calls(
+                &mut a.body,
+                &demand_members,
+                &command_members,
+                &store_names,
+                &store_actions,
+            );
         }
     }
     for f in &mut bundle.functions {
-        resolve_chunk_source_calls(&mut f.body, &demand_members, &store_names, &store_actions);
+        resolve_chunk_source_calls(
+            &mut f.body,
+            &demand_members,
+            &command_members,
+            &store_names,
+            &store_actions,
+        );
     }
     for w in &mut bundle.widgets {
         for p in &mut w.properties {
             if let Some(c) = &mut p.default {
-                resolve_chunk_source_calls(c, &demand_members, &store_names, &store_actions);
+                resolve_chunk_source_calls(
+                    c,
+                    &demand_members,
+                    &command_members,
+                    &store_names,
+                    &store_actions,
+                );
             }
         }
-        resolve_ui_source_calls(&mut w.fallback, &demand_members, &store_names, &store_actions);
+        resolve_ui_source_calls(
+            &mut w.fallback,
+            &demand_members,
+            &command_members,
+            &store_names,
+            &store_actions,
+        );
     }
     for c in &mut bundle.components {
         for p in &mut c.properties {
             if let Some(ch) = &mut p.default {
-                resolve_chunk_source_calls(ch, &demand_members, &store_names, &store_actions);
+                resolve_chunk_source_calls(
+                    ch,
+                    &demand_members,
+                    &command_members,
+                    &store_names,
+                    &store_actions,
+                );
             }
         }
         for s in &mut c.states {
             if let Some(ch) = &mut s.default {
-                resolve_chunk_source_calls(ch, &demand_members, &store_names, &store_actions);
+                resolve_chunk_source_calls(
+                    ch,
+                    &demand_members,
+                    &command_members,
+                    &store_names,
+                    &store_actions,
+                );
             }
         }
         for d in &mut c.derived {
             if let Some(ch) = &mut d.default {
-                resolve_chunk_source_calls(ch, &demand_members, &store_names, &store_actions);
+                resolve_chunk_source_calls(
+                    ch,
+                    &demand_members,
+                    &command_members,
+                    &store_names,
+                    &store_actions,
+                );
             }
         }
         for f in &mut c.functions {
-            resolve_chunk_source_calls(&mut f.body, &demand_members, &store_names, &store_actions);
+            resolve_chunk_source_calls(
+                &mut f.body,
+                &demand_members,
+                &command_members,
+                &store_names,
+                &store_actions,
+            );
         }
         for st in &mut c.styles {
             for prop in &mut st.props {
                 if let StyleValue::Dynamic(ch) = &mut prop.value {
-                    resolve_chunk_source_calls(ch, &demand_members, &store_names, &store_actions);
+                    resolve_chunk_source_calls(
+                        ch,
+                        &demand_members,
+                        &command_members,
+                        &store_names,
+                        &store_actions,
+                    );
                 }
             }
             for r in &mut st.rules {
                 for prop in &mut r.props {
                     if let StyleValue::Dynamic(ch) = &mut prop.value {
-                        resolve_chunk_source_calls(ch, &demand_members, &store_names, &store_actions);
+                        resolve_chunk_source_calls(
+                            ch,
+                            &demand_members,
+                            &command_members,
+                            &store_names,
+                            &store_actions,
+                        );
                     }
                 }
             }
             for r in &mut st.state_rules {
                 for prop in &mut r.props {
                     if let StyleValue::Dynamic(ch) = &mut prop.value {
-                        resolve_chunk_source_calls(ch, &demand_members, &store_names, &store_actions);
+                        resolve_chunk_source_calls(
+                            ch,
+                            &demand_members,
+                            &command_members,
+                            &store_names,
+                            &store_actions,
+                        );
                     }
                 }
             }
         }
-        resolve_ui_source_calls(&mut c.render, &demand_members, &store_names, &store_actions);
+        resolve_ui_source_calls(
+            &mut c.render,
+            &demand_members,
+            &command_members,
+            &store_names,
+            &store_actions,
+        );
     }
 }
 
 fn resolve_chunk_source_calls(
     chunk: &mut Chunk,
     demand_members: &BTreeSet<(String, String)>,
+    command_members: &BTreeSet<(String, String)>,
     store_names: &BTreeSet<String>,
     store_actions: &BTreeSet<(String, String)>,
 ) {
@@ -876,10 +1015,22 @@ fn resolve_chunk_source_calls(
                 ..
             } => {
                 if let Some(c) = ok_chunk {
-                    resolve_chunk_source_calls(c, demand_members, store_names, store_actions);
+                    resolve_chunk_source_calls(
+                        c,
+                        demand_members,
+                        command_members,
+                        store_names,
+                        store_actions,
+                    );
                 }
                 if let Some(c) = err_chunk {
-                    resolve_chunk_source_calls(c, demand_members, store_names, store_actions);
+                    resolve_chunk_source_calls(
+                        c,
+                        demand_members,
+                        command_members,
+                        store_names,
+                        store_actions,
+                    );
                 }
                 if ok_chunk.is_none() && err_chunk.is_none() {
                     if demand_members.contains(&(source.clone(), command.clone())) {
@@ -901,23 +1052,54 @@ fn resolve_chunk_source_calls(
             Op::CreateDemand { stream_ops, .. } => {
                 for sop in stream_ops {
                     if let StreamOp::Fold { init, reducer, .. } = sop {
-                        resolve_chunk_source_calls(init, demand_members, store_names, store_actions);
-                        resolve_chunk_source_calls(reducer, demand_members, store_names, store_actions);
+                        resolve_chunk_source_calls(
+                            init,
+                            demand_members,
+                            command_members,
+                            store_names,
+                            store_actions,
+                        );
+                        resolve_chunk_source_calls(
+                            reducer,
+                            demand_members,
+                            command_members,
+                            store_names,
+                            store_actions,
+                        );
                     }
                 }
             }
             Op::ListTransform { body, .. } => {
-                resolve_chunk_source_calls(body, demand_members, store_names, store_actions);
+                resolve_chunk_source_calls(
+                    body,
+                    demand_members,
+                    command_members,
+                    store_names,
+                    store_actions,
+                );
             }
             Op::ListReduce { init, body, .. } => {
-                resolve_chunk_source_calls(init, demand_members, store_names, store_actions);
-                resolve_chunk_source_calls(body, demand_members, store_names, store_actions);
+                resolve_chunk_source_calls(
+                    init,
+                    demand_members,
+                    command_members,
+                    store_names,
+                    store_actions,
+                );
+                resolve_chunk_source_calls(
+                    body,
+                    demand_members,
+                    command_members,
+                    store_names,
+                    store_actions,
+                );
             }
             _ => {}
         }
     }
 
-    // Second pass: peephole `[LoadVar(Store), GetField(f)]` -> `LoadStoreSignal`
+    // Second pass: peephole `[LoadVar(Store), GetField(f)]` -> `LoadStoreSignal`,
+    // `[LoadVar(Source), GetField(cmd)]` -> `BindCommand`,
     // and `[LoadVar("theme"), GetField(tok)]` -> `LoadThemeToken` while adjusting jump targets!
     let mut i = 0;
     while i + 1 < chunk.ops.len() {
@@ -926,6 +1108,14 @@ fn resolve_chunk_source_calls(
                 Some(Op::LoadStoreSignal {
                     store: name.clone(),
                     field: field.clone(),
+                })
+            }
+            (Op::LoadVar(name), Op::GetField(field))
+                if command_members.contains(&(name.clone(), field.clone())) =>
+            {
+                Some(Op::BindCommand {
+                    source: name.clone(),
+                    command: field.clone(),
                 })
             }
             (Op::LoadVar(name), Op::GetField(tok)) if name == "theme" => {
@@ -951,13 +1141,20 @@ fn resolve_chunk_source_calls(
 fn resolve_ui_source_calls(
     nodes: &mut [UiNode],
     demand_members: &BTreeSet<(String, String)>,
+    command_members: &BTreeSet<(String, String)>,
     store_names: &BTreeSet<String>,
     store_actions: &BTreeSet<(String, String)>,
 ) {
     for node in nodes {
         match node {
             UiNode::TextExpr(ch) => {
-                resolve_chunk_source_calls(ch, demand_members, store_names, store_actions);
+                resolve_chunk_source_calls(
+                    ch,
+                    demand_members,
+                    command_members,
+                    store_names,
+                    store_actions,
+                );
             }
             UiNode::Element {
                 style_ref,
@@ -969,31 +1166,85 @@ fn resolve_ui_source_calls(
             } => {
                 for sref in style_ref.iter_mut().chain(extra_styles.iter_mut()) {
                     for arg in &mut sref.args {
-                        resolve_chunk_source_calls(arg, demand_members, store_names, store_actions);
+                        resolve_chunk_source_calls(
+                            arg,
+                            demand_members,
+                            command_members,
+                            store_names,
+                            store_actions,
+                        );
                     }
                 }
                 for a in attrs {
-                    resolve_chunk_source_calls(&mut a.value, demand_members, store_names, store_actions);
+                    resolve_chunk_source_calls(
+                        &mut a.value,
+                        demand_members,
+                        command_members,
+                        store_names,
+                        store_actions,
+                    );
                 }
                 for ev in events {
-                    resolve_chunk_source_calls(&mut ev.handler, demand_members, store_names, store_actions);
+                    resolve_chunk_source_calls(
+                        &mut ev.handler,
+                        demand_members,
+                        command_members,
+                        store_names,
+                        store_actions,
+                    );
                 }
-                resolve_ui_source_calls(children, demand_members, store_names, store_actions);
+                resolve_ui_source_calls(
+                    children,
+                    demand_members,
+                    command_members,
+                    store_names,
+                    store_actions,
+                );
             }
             UiNode::WhenValue { expr, arms } => {
-                resolve_chunk_source_calls(expr, demand_members, store_names, store_actions);
+                resolve_chunk_source_calls(
+                    expr,
+                    demand_members,
+                    command_members,
+                    store_names,
+                    store_actions,
+                );
                 for (_, body) in arms {
-                    resolve_ui_source_calls(body, demand_members, store_names, store_actions);
+                    resolve_ui_source_calls(
+                        body,
+                        demand_members,
+                        command_members,
+                        store_names,
+                        store_actions,
+                    );
                 }
             }
             UiNode::WhenTarget { arms } => {
                 for (_, body) in arms {
-                    resolve_ui_source_calls(body, demand_members, store_names, store_actions);
+                    resolve_ui_source_calls(
+                        body,
+                        demand_members,
+                        command_members,
+                        store_names,
+                        store_actions,
+                    );
                 }
             }
             UiNode::Let { value, body, .. } => {
-                resolve_chunk_source_calls(value, demand_members, store_names, store_actions);
-                resolve_ui_source_calls(body, demand_members, store_names, store_actions);
+                resolve_chunk_source_calls(
+                    value,
+                    demand_members,
+                    command_members,
+                    store_names,
+                    store_actions,
+                );
+                resolve_ui_source_calls(
+                    body,
+                    demand_members,
+                    command_members,
+                    store_names,
+                    store_actions,
+                );
             }
             UiNode::For {
                 list_expr,
@@ -1001,20 +1252,56 @@ fn resolve_ui_source_calls(
                 body,
                 ..
             } => {
-                resolve_chunk_source_calls(list_expr, demand_members, store_names, store_actions);
+                resolve_chunk_source_calls(
+                    list_expr,
+                    demand_members,
+                    command_members,
+                    store_names,
+                    store_actions,
+                );
                 if let Some(k) = key_expr {
-                    resolve_chunk_source_calls(k, demand_members, store_names, store_actions);
+                    resolve_chunk_source_calls(
+                        k,
+                        demand_members,
+                        command_members,
+                        store_names,
+                        store_actions,
+                    );
                 }
-                resolve_ui_source_calls(body, demand_members, store_names, store_actions);
+                resolve_ui_source_calls(
+                    body,
+                    demand_members,
+                    command_members,
+                    store_names,
+                    store_actions,
+                );
             }
             UiNode::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                resolve_chunk_source_calls(cond, demand_members, store_names, store_actions);
-                resolve_ui_source_calls(then_branch, demand_members, store_names, store_actions);
-                resolve_ui_source_calls(else_branch, demand_members, store_names, store_actions);
+                resolve_chunk_source_calls(
+                    cond,
+                    demand_members,
+                    command_members,
+                    store_names,
+                    store_actions,
+                );
+                resolve_ui_source_calls(
+                    then_branch,
+                    demand_members,
+                    command_members,
+                    store_names,
+                    store_actions,
+                );
+                resolve_ui_source_calls(
+                    else_branch,
+                    demand_members,
+                    command_members,
+                    store_names,
+                    store_actions,
+                );
             }
             UiNode::ComponentRef {
                 style_ref,
@@ -1026,25 +1313,59 @@ fn resolve_ui_source_calls(
             } => {
                 for sref in style_ref.iter_mut().chain(extra_styles.iter_mut()) {
                     for arg in &mut sref.args {
-                        resolve_chunk_source_calls(arg, demand_members, store_names, store_actions);
+                        resolve_chunk_source_calls(
+                            arg,
+                            demand_members,
+                            command_members,
+                            store_names,
+                            store_actions,
+                        );
                     }
                 }
                 for (_, p) in props {
-                    resolve_chunk_source_calls(p, demand_members, store_names, store_actions);
+                    resolve_chunk_source_calls(
+                        p,
+                        demand_members,
+                        command_members,
+                        store_names,
+                        store_actions,
+                    );
                 }
                 for ev in events {
-                    resolve_chunk_source_calls(&mut ev.handler, demand_members, store_names, store_actions);
+                    resolve_chunk_source_calls(
+                        &mut ev.handler,
+                        demand_members,
+                        command_members,
+                        store_names,
+                        store_actions,
+                    );
                 }
-                resolve_ui_source_calls(children, demand_members, store_names, store_actions);
+                resolve_ui_source_calls(
+                    children,
+                    demand_members,
+                    command_members,
+                    store_names,
+                    store_actions,
+                );
             }
             UiNode::HostListener { events } => {
                 for ev in events {
-                    resolve_chunk_source_calls(&mut ev.handler, demand_members, store_names, store_actions);
+                    resolve_chunk_source_calls(
+                        &mut ev.handler,
+                        demand_members,
+                        command_members,
+                        store_names,
+                        store_actions,
+                    );
                 }
             }
-            UiNode::SlotFill { children, .. } => {
-                resolve_ui_source_calls(children, demand_members, store_names, store_actions)
-            }
+            UiNode::SlotFill { children, .. } => resolve_ui_source_calls(
+                children,
+                demand_members,
+                command_members,
+                store_names,
+                store_actions,
+            ),
             UiNode::Slot { .. } | UiNode::TextStatic(_) => {}
         }
     }
@@ -1137,6 +1458,9 @@ fn resolve_chunk_scopes(chunk: &mut Chunk, scope: &std::collections::BTreeMap<St
             Op::ListReduce { init, body, .. } => {
                 resolve_chunk_scopes(init, scope);
                 resolve_chunk_scopes(body, scope);
+            }
+            Op::BindCommand { source, .. } => {
+                *source = resolve_name(source, scope);
             }
             Op::LoadStoreSignal { store, .. }
             | Op::StoreStoreSignal { store, .. }
@@ -1422,6 +1746,25 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn consume_keyword(&mut self, kw: &str) -> bool {
+        self.skip_ws();
+        if self.peek_str(kw) {
+            let after = self.pos + kw.len();
+            let boundary = self.src[after..]
+                .chars()
+                .next()
+                .map(|c| !c.is_alphanumeric() && c != '_' && c != '-')
+                .unwrap_or(true);
+            if boundary {
+                for _ in kw.chars() {
+                    self.advance();
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     fn expect_str(&mut self, s: &str) -> Result<(), CompileError> {
         if self.consume_str(s) {
             Ok(())
@@ -1504,6 +1847,8 @@ impl<'a> Parser<'a> {
         let mut themes = Vec::new();
         let mut styles = Vec::new();
         let mut stores = Vec::new();
+        let mut signals = Vec::new();
+        let mut derived_signals = Vec::new();
         let mut functions = Vec::new();
         let mut widgets = Vec::new();
         let mut ports = Vec::new();
@@ -1547,6 +1892,14 @@ impl<'a> Parser<'a> {
                     styles.push(self.parse_style(&prefix)?);
                 }
                 "store" => stores.push(self.parse_store_def()?),
+                "signal" => {
+                    let (decl, is_derived) = self.parse_signal_decl()?;
+                    if is_derived {
+                        derived_signals.push(decl);
+                    } else {
+                        signals.push(decl);
+                    }
+                }
                 "fun" => functions.push(self.parse_fun_def()?),
                 "widget" => widgets.push(self.parse_widget_def()?),
                 "port" => ports.push(self.parse_port_def(false)?),
@@ -1573,6 +1926,8 @@ impl<'a> Parser<'a> {
             themes,
             styles,
             stores,
+            signals,
+            derived_signals,
             functions,
             widgets,
             ports,
@@ -4055,6 +4410,9 @@ impl<'a> Parser<'a> {
             } else if self.consume_str("!=") {
                 self.compile_cmp(chunk)?;
                 chunk.ops.push(Op::Neq);
+            } else if self.consume_keyword("is") {
+                let variant = self.parse_ident()?;
+                chunk.ops.push(Op::IsVariant(variant));
             } else {
                 break;
             }
@@ -4162,6 +4520,23 @@ impl<'a> Parser<'a> {
                         _ => unreachable!(),
                     }
                     parsed_special = true;
+                }
+            } else if first == "Target" && self.peek_str(".") {
+                self.advance();
+                let member = self.parse_ident()?;
+                if member == "supports" && self.consume_str("(") {
+                    self.compile_ternary(chunk)?;
+                    self.expect_str(")")?;
+                    chunk.ops.push(Op::TargetSupports);
+                    parsed_special = true;
+                } else if matches!(member.as_str(), "port" | "form" | "scheme" | "width") {
+                    chunk.ops.push(Op::LoadTargetField(member));
+                    parsed_special = true;
+                } else {
+                    return self.err(format!(
+                        "unknown Target property '{}' (expected port, form, scheme, width, or supports(...))",
+                        member
+                    ));
                 }
             } else if first
                 .chars()
@@ -4503,6 +4878,31 @@ impl<'a> Parser<'a> {
             "when" => self.compile_when_expr(chunk)?,
             _ => {
                 if self.peek_ws_char() == Some('(') {
+                    let save_args = (self.pos, self.line, self.col);
+                    if let Ok(args) = self.parse_named_args() {
+                        if !args.is_empty() {
+                            let mut arg_names = Vec::with_capacity(args.len());
+                            for (name, mut arg_chunk) in args {
+                                arg_names.push(name);
+                                let offset = chunk.ops.len();
+                                for op in &mut arg_chunk.ops {
+                                    match op {
+                                        Op::Jump(t) | Op::JumpIfFalse(t) => *t += offset,
+                                        _ => {}
+                                    }
+                                }
+                                chunk.ops.append(&mut arg_chunk.ops);
+                            }
+                            chunk.ops.push(Op::CallBoundCommand {
+                                var: ident,
+                                arg_names,
+                            });
+                            return Ok(());
+                        }
+                    }
+                    self.pos = save_args.0;
+                    self.line = save_args.1;
+                    self.col = save_args.2;
                     self.expect_str("(")?;
                     let mut arg_count = 0usize;
                     loop {

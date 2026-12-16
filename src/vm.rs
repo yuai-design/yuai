@@ -1384,8 +1384,15 @@ impl Vm {
                 });
 
                 let signal_discriminant: Option<(&str, Option<Value>)> = match &val {
-                    Value::Signal(SignalRef::CommandIdle) => Some(("Idle", None)),
-                    Value::Signal(SignalRef::Command(cmd_id)) => {
+                    Value::Signal(SignalRef::CommandIdle)
+                    | Value::Signal(SignalRef::BoundCommand { last_id: None, .. }) => {
+                        Some(("Idle", None))
+                    }
+                    Value::Signal(SignalRef::Command(cmd_id))
+                    | Value::Signal(SignalRef::BoundCommand {
+                        last_id: Some(cmd_id),
+                        ..
+                    }) => {
                         self.record_dep(SignalKey::Command(*cmd_id));
                         match self
                             .command_states
@@ -2359,6 +2366,26 @@ impl Vm {
                     };
                     stack.push(Value::Bool(res));
                 }
+                Op::IsVariant(variant) => {
+                    let val = stack.pop().unwrap_or(Value::Null);
+                    let matched = match &val {
+                        Value::Signal(sref) => {
+                            let st = self.eval_signal_field(sref, "state");
+                            st == Value::String(variant.clone())
+                        }
+                        Value::String(s) => s == variant,
+                        Value::Map(m) => m
+                            .get("state")
+                            .or_else(|| m.get("variant"))
+                            .and_then(|v| match v {
+                                Value::String(s) => Some(s == variant),
+                                _ => None,
+                            })
+                            .unwrap_or(false),
+                        _ => false,
+                    };
+                    stack.push(Value::Bool(matched));
+                }
                 Op::Not => {
                     let a = stack.pop().unwrap_or(Value::Null);
                     stack.push(Value::Bool(!a.is_truthy()));
@@ -2423,6 +2450,19 @@ impl Vm {
                             &empty_events,
                             &mut dummy_cmds,
                             &mut dummy_routes,
+                        )
+                    } else if *arg_count == 0
+                        && self.is_bound_command_var(instance_path, active_store, name)
+                    {
+                        self.invoke_bound_command(
+                            instance_path,
+                            comp_name,
+                            active_store,
+                            name,
+                            BTreeMap::new(),
+                            &mut_locals,
+                            parent_events,
+                            commands,
                         )
                     } else {
                         eval_builtin_function(name, &args)
@@ -2636,6 +2676,33 @@ impl Vm {
                     });
                     stack.push(Value::Signal(SignalRef::Command(cmd_id)));
                 }
+                Op::BindCommand { source, command } => {
+                    stack.push(Value::Signal(SignalRef::BoundCommand {
+                        source: source.clone(),
+                        command: command.clone(),
+                        last_id: None,
+                    }));
+                }
+                Op::CallBoundCommand { var, arg_names } => {
+                    let n = arg_names.len();
+                    let start = stack.len().saturating_sub(n);
+                    let vals: Vec<Value> = stack.drain(start..).collect();
+                    let mut args = BTreeMap::new();
+                    for (name, val) in arg_names.iter().zip(vals.into_iter()) {
+                        args.insert(name.clone(), val);
+                    }
+                    let res = self.invoke_bound_command(
+                        instance_path,
+                        comp_name,
+                        active_store,
+                        var,
+                        args,
+                        &mut_locals,
+                        parent_events,
+                        commands,
+                    );
+                    stack.push(res);
+                }
                 Op::CreateDemand {
                     source,
                     query,
@@ -2726,6 +2793,27 @@ impl Vm {
                     let pat = stack.pop().unwrap_or(Value::Null).to_display_string();
                     stack.push(Value::Bool(route_matches_pattern(&self.route.path, &pat)));
                 }
+                Op::LoadTargetField(field) => {
+                    self.record_dep(SignalKey::Target);
+                    let v = match field.as_str() {
+                        "port" => Value::String(self.target.port.clone()),
+                        "form" => Value::String(self.target.form.clone()),
+                        "scheme" => Value::String(self.target.scheme.clone()),
+                        "width" => Value::Int(self.target.width as i64),
+                        _ => Value::Null,
+                    };
+                    stack.push(v);
+                }
+                Op::TargetSupports => {
+                    self.record_dep(SignalKey::Target);
+                    let cap = stack.pop().unwrap_or(Value::Null).to_display_string();
+                    let supported = self
+                        .target
+                        .capabilities
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&cap));
+                    stack.push(Value::Bool(supported));
+                }
                 Op::Pop => {
                     stack.pop();
                 }
@@ -2809,17 +2897,129 @@ impl Vm {
         resolved
     }
 
+    fn is_bound_command_var(
+        &self,
+        instance_path: &str,
+        active_store: Option<&str>,
+        var: &str,
+    ) -> bool {
+        if let Some(st) = active_store {
+            if matches!(
+                self.store_state.get(st).and_then(|m| m.get(var)),
+                Some(Value::Signal(SignalRef::BoundCommand { .. }))
+            ) {
+                return true;
+            }
+        }
+        matches!(
+            self.instance_state
+                .get(instance_path)
+                .and_then(|m| m.get(var)),
+            Some(Value::Signal(SignalRef::BoundCommand { .. }))
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_bound_command(
+        &mut self,
+        instance_path: &str,
+        comp_name: &str,
+        active_store: Option<&str>,
+        var: &str,
+        args: BTreeMap<String, Value>,
+        mut_locals: &BTreeMap<String, Value>,
+        parent_events: &BTreeMap<String, Box<BoundHandler>>,
+        commands: &mut Vec<CommandInvoke>,
+    ) -> Value {
+        let store_bound = active_store.and_then(|st| {
+            self.store_state
+                .get(st)
+                .and_then(|m| m.get(var))
+                .cloned()
+                .map(|v| (st.to_string(), v))
+        });
+        let (target_store, current) = if let Some((st, val)) = store_bound {
+            (Some(st), Some(val))
+        } else {
+            (
+                None,
+                self.instance_state
+                    .get(instance_path)
+                    .and_then(|m| m.get(var))
+                    .cloned(),
+            )
+        };
+        let Some(Value::Signal(SignalRef::BoundCommand {
+            source, command, ..
+        })) = current
+        else {
+            return Value::Null;
+        };
+
+        let cmd_id = self.next_command_id;
+        self.next_command_id += 1;
+        self.command_states.insert(cmd_id, CommandState::Running);
+        self.mark_dirty(SignalKey::Command(cmd_id));
+        self.pending_commands.insert(
+            cmd_id,
+            PendingCommand {
+                source: source.clone(),
+                command: command.clone(),
+                instance_path: instance_path.to_string(),
+                comp_name: comp_name.to_string(),
+                locals: mut_locals.clone(),
+                parent_events: parent_events.clone(),
+                ok_var: None,
+                ok_chunk: None,
+                err_var: None,
+                err_chunk: None,
+            },
+        );
+        commands.push(CommandInvoke {
+            command_id: cmd_id,
+            source: source.clone(),
+            command: command.clone(),
+            args,
+        });
+        let updated = Value::Signal(SignalRef::BoundCommand {
+            source,
+            command,
+            last_id: Some(cmd_id),
+        });
+        if let Some(st) = target_store {
+            self.store_state
+                .entry(st.clone())
+                .or_default()
+                .insert(var.to_string(), updated);
+            self.mark_dirty(SignalKey::StoreSignal(st, var.to_string()));
+        } else {
+            self.instance_state
+                .entry(instance_path.to_string())
+                .or_default()
+                .insert(var.to_string(), updated);
+            self.mark_dirty(SignalKey::LocalState(
+                instance_path.to_string(),
+                var.to_string(),
+            ));
+        }
+        Value::Signal(SignalRef::Command(cmd_id))
+    }
+
     /// Evaluates reactive inspection fields on `Value::Signal(...)` while recording exact dependencies.
     fn eval_signal_field(&mut self, sref: &SignalRef, field: &str) -> Value {
         match sref {
-            SignalRef::CommandIdle => match field {
+            SignalRef::CommandIdle | SignalRef::BoundCommand { last_id: None, .. } => match field {
                 "isIdle" => Value::Bool(true),
                 "isRunning" | "isSucceeded" | "isFailed" => Value::Bool(false),
                 "state" => Value::String("Idle".into()),
                 "value" | "error" => Value::Null,
                 _ => Value::Null,
             },
-            SignalRef::Command(cmd_id) => {
+            SignalRef::Command(cmd_id)
+            | SignalRef::BoundCommand {
+                last_id: Some(cmd_id),
+                ..
+            } => {
                 self.record_dep(SignalKey::Command(*cmd_id));
                 let cstate = self
                     .command_states
@@ -2985,7 +3185,10 @@ fn collect_rendered_node_ids(nodes: &[RenderedNode], out: &mut BTreeSet<u32>) {
 
 fn collect_referenced_command_ids(val: &Value, out: &mut BTreeSet<u32>) {
     match val {
-        Value::Signal(SignalRef::Command(id)) => {
+        Value::Signal(SignalRef::Command(id))
+        | Value::Signal(SignalRef::BoundCommand {
+            last_id: Some(id), ..
+        }) => {
             out.insert(*id);
         }
         Value::List(items) => {

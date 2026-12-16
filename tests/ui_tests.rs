@@ -2,7 +2,7 @@
 use yuai::{compile, compiler::compile_with_options, test_runner::run_bundle_tests, Bundle};
 
 fn pass(bundle: Bundle) {
-    assert_eq!(bundle.version, 12);
+    assert_eq!(bundle.version, yuai::ir::BUNDLE_VERSION);
     let bytes = bundle.to_bytes().unwrap();
     let binary = Bundle::from_bytes(&bytes).unwrap();
     assert_eq!(binary.to_bytes().unwrap(), bytes);

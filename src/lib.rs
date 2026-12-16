@@ -2386,6 +2386,193 @@ component Main {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
+    #[test]
+    fn signal_first_bound_commands_module_signals_target_signals_and_is_variant() {
+        let src = r##"
+enum Severity { Info, Warning, Critical }
+
+source Todos {
+  query list() : List(Map)
+  command toggle(id: Int) : Result(String, Any)
+  command refresh() : Result(String, Any)
+}
+
+module Counter {
+  signal count = 0
+  signal label => "Count: #{count}"
+  fun bump(delta: Int) {
+    count = count + delta
+  }
+}
+
+component TodoRow {
+  property id: Int = 0
+  property title: String = ""
+  signal toggle = Todos.toggle
+
+  fun render {
+    <Button onClick={toggle(id: id)} disabled={toggle is Running}>
+      {when toggle {
+        Idle => "#{title}:idle"
+        Running => "#{title}:saving"
+        Succeeded(msg) => "#{title}:saved:#{msg}"
+        Failed(err) => "#{title}:err:#{err}"
+      }}
+    </Button>
+  }
+}
+
+component App {
+  signal items => Todos.list()
+  signal refresh = Todos.refresh
+  signal sev: Severity = Critical
+  signal compact => Target.form == "mobile" || Target.width < 640
+  signal hoverable => Target.supports("hover")
+  signal layoutMode => compact ? "compact" : "wide"
+  signal hoverMode => hoverable ? "hover" : "touch"
+  signal layoutLabel => "layout:#{layoutMode}:#{Target.port}:#{Target.scheme}:#{hoverMode}"
+  signal sevMode => sev is Critical ? "crit" : "ok"
+  signal sevLabel => "sev:#{sevMode}"
+  signal qMode => items is Pending ? "pending" : items is Ready ? "ready" : "other"
+  signal qLabel => "q:#{qMode}"
+
+  fun render {
+    <Column>
+      <Text>{layoutLabel}</Text>
+      <Text>{sevLabel}</Text>
+      <Text>{Counter.label}</Text>
+      <Button onClick={Counter.bump(2)}>"bump"</Button>
+      <Button onClick={refresh()}>{if refresh is Running { "refreshing" } else { "refresh" }}</Button>
+      <Text>{qLabel}</Text>
+      {when items {
+        Pending => <Text>"loading-items"</Text>
+        Ready(rows) => {
+          for row of rows key row.id {
+            <TodoRow id={row.id} title={row.title} />
+          }
+        }
+        Failed(e) => <Text>"failed:#{e}"</Text>
+      }}
+    </Column>
+  }
+}
+"##;
+
+        let bundle = compile(src).expect("compile signal-first app");
+        assert_eq!(bundle.version, ir::BUNDLE_VERSION);
+
+        // Start on desktop web target (width 1200, hover supported)
+        let (mut vm, b0) = Vm::init(bundle.clone(), Route::default());
+        let h0 = html::render_nodes_html(&vm.rendered);
+        assert!(h0.contains("layout:wide:web:light:hover"), "got: {h0}");
+        assert!(h0.contains("sev:crit"), "got: {h0}");
+        assert!(h0.contains("Count: 0"), "got: {h0}");
+        assert!(h0.contains("q:pending"), "got: {h0}");
+        assert!(h0.contains("loading-items"), "got: {h0}");
+
+        // 1. Module signals & actions (folded store)
+        let btns = find_all_tag_ids(&vm.rendered, "Button");
+        assert_eq!(btns.len(), 2);
+        let _ = vm.dispatch(InputEvent::UserEvent {
+            node_id: btns[0],
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        let h1 = html::render_nodes_html(&vm.rendered);
+        assert!(h1.contains("Count: 2"), "got: {h1}");
+
+        // 2. Zero-arg bound command `refresh()` + `refresh is Running`
+        let b_ref = vm.dispatch(InputEvent::UserEvent {
+            node_id: btns[1],
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        assert_eq!(b_ref.commands.len(), 1);
+        assert_eq!(b_ref.commands[0].source, "Todos");
+        assert_eq!(b_ref.commands[0].command, "refresh");
+        let h_ref = html::render_nodes_html(&vm.rendered);
+        assert!(h_ref.contains("refreshing"), "got: {h_ref}");
+        let _ = vm.dispatch(InputEvent::CommandResult {
+            command_id: b_ref.commands[0].command_id,
+            ok: true,
+            value: Value::String("ok".into()),
+        });
+        let h_ref_done = html::render_nodes_html(&vm.rendered);
+        assert!(h_ref_done.contains(">refresh<"), "got: {h_ref_done}");
+
+        // 3. Target as host signal reacts to TargetChanged
+        let _ = vm.dispatch(InputEvent::TargetChanged {
+            target: Target::ios(),
+        });
+        let h_ios = html::render_nodes_html(&vm.rendered);
+        assert!(h_ios.contains("layout:compact:ios:light:touch"), "got: {h_ios}");
+
+        // 4. Deliver query data -> `items is Ready` + two independent TodoRow instances
+        let demand_id = b0
+            .demands
+            .iter()
+            .find_map(|d| match d {
+                DemandOp::Subscribe { demand_id, .. } => Some(demand_id.clone()),
+                _ => None,
+            })
+            .expect("Todos.list subscription");
+        let mut row1 = BTreeMap::new();
+        row1.insert("id".into(), Value::Int(1));
+        row1.insert("title".into(), Value::String("Alpha".into()));
+        let mut row2 = BTreeMap::new();
+        row2.insert("id".into(), Value::Int(2));
+        row2.insert("title".into(), Value::String("Beta".into()));
+        let _ = vm.dispatch(InputEvent::DataResult {
+            demand_id,
+            ok: true,
+            value: Value::List(vec![Value::Map(row1), Value::Map(row2)]),
+        });
+        let h_rows = html::render_nodes_html(&vm.rendered);
+        assert!(h_rows.contains("q:ready"), "got: {h_rows}");
+        assert!(h_rows.contains("Alpha:idle"), "got: {h_rows}");
+        assert!(h_rows.contains("Beta:idle"), "got: {h_rows}");
+
+        // 5. Click row 1's bound command: row 1 becomes Running while row 2 stays Idle!
+        let all_btns = find_all_tag_ids(&vm.rendered, "Button");
+        assert_eq!(all_btns.len(), 4); // bump, refresh, Alpha, Beta
+        let b_row1 = vm.dispatch(InputEvent::UserEvent {
+            node_id: all_btns[2],
+            event: "click".into(),
+            payload: Value::Null,
+        });
+        assert_eq!(b_row1.commands.len(), 1);
+        assert_eq!(b_row1.commands[0].source, "Todos");
+        assert_eq!(b_row1.commands[0].command, "toggle");
+        assert_eq!(b_row1.commands[0].args.get("id"), Some(&Value::Int(1)));
+
+        let h_r1_running = html::render_nodes_html(&vm.rendered);
+        assert!(h_r1_running.contains("Alpha:saving"), "got: {h_r1_running}");
+        assert!(h_r1_running.contains("Beta:idle"), "got: {h_r1_running}");
+
+        // Complete row 1's command -> Succeeded
+        let _ = vm.dispatch(InputEvent::CommandResult {
+            command_id: b_row1.commands[0].command_id,
+            ok: true,
+            value: Value::String("done".into()),
+        });
+        let h_r1_done = html::render_nodes_html(&vm.rendered);
+        assert!(h_r1_done.contains("Alpha:saved:done"), "got: {h_r1_done}");
+        assert!(h_r1_done.contains("Beta:idle"), "got: {h_r1_done}");
+
+        // 6. Compile-time check: invoking bound command during render is rejected
+        let bad_render_call = r#"
+source Todos { command toggle(id: Int) : Result(String, Any) }
+component Bad {
+  signal toggle = Todos.toggle
+  fun render {
+    <Text>{toggle(id: 1)}</Text>
+  }
+}
+"#;
+        let err = compile(bad_render_call).unwrap_err();
+        assert!(err.message.contains("cannot invoke bound command"), "{}", err.message);
+    }
+
     fn find_all_tag_ids(nodes: &[RenderedNode], target: &str) -> Vec<u32> {
         let mut out = Vec::new();
         for n in nodes {

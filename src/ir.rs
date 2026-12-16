@@ -2,7 +2,7 @@ use crate::value::Value;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const BUNDLE_VERSION: u16 = 12;
+pub const BUNDLE_VERSION: u16 = 13;
 
 /// Language-owned semantic attributes (`yuai:*`) valid on any component across any target.
 /// Targets translate these to native accessibility, testing, tooltip, and focus APIs.
@@ -1163,6 +1163,7 @@ pub enum Op {
     Neg,
     Eq,
     Neq,
+    IsVariant(String),
     Lt,
     Lte,
     Gt,
@@ -1227,6 +1228,16 @@ pub enum Op {
         #[serde(default)]
         err_chunk: Option<Chunk>,
     },
+    /// Binds a source command into a component-local command signal (`signal toggle = DemoTodos.toggle`).
+    BindCommand {
+        source: String,
+        command: String,
+    },
+    /// Invokes a bound command signal by variable name (`toggle(id: task.id)`).
+    CallBoundCommand {
+        var: String,
+        arg_names: Vec<String>,
+    },
     /// First-class reactive query/stream demand signal (`Source.query(...)` / `Source.stream(...).window(N)`).
     CreateDemand {
         source: String,
@@ -1235,6 +1246,8 @@ pub enum Op {
         #[serde(default)]
         stream_ops: Vec<StreamOp>,
     },
+    LoadTargetField(String),
+    TargetSupports,
     LoadRoutePath,
     LoadRouteParam(String),
     NavigateRoute {
