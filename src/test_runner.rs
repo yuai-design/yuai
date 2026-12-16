@@ -1,8 +1,9 @@
-use crate::ir::{Bundle, TestDef, TestStep};
-use crate::ports::builtin_port;
-use crate::protocol::{InputEvent, RenderedNode, Route, StreamDeliveryOp, Target};
+use crate::ir::*;
+use crate::ports::{builtin_port, PortCapabilities};
+use crate::protocol::*;
 use crate::value::Value;
-use crate::vm::{make_demand_id, Vm};
+use crate::vm::{inspection::Node, Vm};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone)]
 pub struct TestOutcome {
@@ -11,265 +12,622 @@ pub struct TestOutcome {
     pub error: Option<String>,
 }
 
-/// Execute all declarative `test "..." { ... }` blocks declared in a compiled `Bundle`.
 pub fn run_bundle_tests(bundle: &Bundle) -> Vec<TestOutcome> {
     bundle
         .tests
         .iter()
-        .map(|t| run_single_test(bundle, t))
+        .map(|test| {
+            let name = match &test.subject {
+                Some(c) => format!("{c}::{}", test.name),
+                None => test.name.clone(),
+            };
+            let error = run(bundle, test).err();
+            TestOutcome {
+                name,
+                passed: error.is_none(),
+                error,
+            }
+        })
         .collect()
 }
 
-fn run_single_test(bundle: &Bundle, test: &TestDef) -> TestOutcome {
-    let mut vm: Option<Vm> = None;
+pub(crate) fn profile(b: &Bundle, name: Option<&str>, packs: &[String]) -> Result<Target, String> {
+    let Some(name) = name else {
+        return if packs.is_empty() {
+            Ok(Target::default())
+        } else {
+            Err("packs require an explicit target".into())
+        };
+    };
+    let mut port = match b.get_port(name) {
+        Some(p) if p.is_pack() => return Err(format!("{name} is a pack, not a target")),
+        Some(p) => PortCapabilities::from_port_def(p),
+        None => builtin_port(name).ok_or_else(|| format!("unknown target {name}"))?,
+    };
+    for pack in packs {
+        let def = b
+            .get_port(pack)
+            .filter(|p| p.is_pack())
+            .ok_or_else(|| format!("unknown pack {pack}"))?;
+        port.attach_pack(def)?;
+    }
+    Ok(port.sample_target)
+}
 
-    for (step_idx, step) in test.steps.iter().enumerate() {
-        let res = match step {
-            TestStep::Render {
-                component,
-                route,
-                target,
+// A test mount goes through ordinary component invocation, including defaults,
+// forwarding, slots and events. This wrapper exists only in the session's copy.
+fn mount_node(b: &Bundle, p: &TestPattern) -> UiNode {
+    if let Some(s) = &p.text {
+        return UiNode::TextStatic(s.clone());
+    }
+    let children = p.children.iter().map(|c| mount_node(b, c)).collect();
+    if p.name == "Slot" {
+        return UiNode::SlotFill {
+            name: p
+                .props
+                .get("name")
+                .map(Value::to_display_string)
+                .unwrap_or_default(),
+            children,
+        };
+    }
+    let mut styles = p.styles.iter().map(|s| StyleRef {
+        name: s.clone(),
+        args: vec![],
+    });
+    let style_ref = styles.next();
+    let extra_styles = styles.collect();
+    let props = p.props.iter().map(|(k, v)| {
+        (
+            k.clone(),
+            Chunk {
+                ops: vec![Op::PushConst(v.clone())],
+            },
+        )
+    });
+    if b.get_component(&p.name).is_some() || b.get_widget(&p.name).is_some() {
+        UiNode::ComponentRef {
+            name: p.name.clone(),
+            props: props.collect(),
+            events: vec![],
+            style_ref,
+            extra_styles,
+            children,
+        }
+    } else {
+        UiNode::Element {
+            tag: p.name.clone(),
+            attrs: props
+                .map(|(name, value)| AttrBinding { name, value })
+                .collect(),
+            events: vec![],
+            style_ref,
+            extra_styles,
+            children,
+        }
+    }
+}
+
+fn run(b: &Bundle, test: &TestDef) -> Result<(), String> {
+    let mut session: Option<TestSession> = None;
+    for (i, step) in test.steps.iter().enumerate() {
+        let result = (|| {
+            use TestStep::*;
+            match step {
+                Mount {
+                    root,
+                    target,
+                    route,
+                    packs,
+                } => {
+                    let mut bundle = b.clone();
+                    bundle.entry = "$test".into();
+                    bundle.components.push(ComponentDef {
+                        name: bundle.entry.clone(),
+                        properties: vec![],
+                        states: vec![],
+                        derived: vec![],
+                        events: vec![],
+                        functions: vec![],
+                        styles: vec![],
+                        render: vec![mount_node(b, root)],
+                    });
+                    session = Some(TestSession::new(
+                        bundle,
+                        route,
+                        profile(b, target.as_deref(), packs)?,
+                        false,
+                        test.subject.as_deref(),
+                    ));
+                }
+                Render {
+                    component,
+                    target,
+                    route,
+                } => {
+                    let mut bundle = b.clone();
+                    if b.get_component(component).is_none() {
+                        return Err(format!("unknown component {component}"));
+                    }
+                    bundle.entry = component.clone();
+                    session = Some(TestSession::new(
+                        bundle,
+                        route,
+                        profile(b, target.as_deref(), &[])?,
+                        true,
+                        None,
+                    ));
+                }
+                Check {
+                    observation: TestObservation::Function(name, args, expected),
+                    negative,
+                } => {
+                    let actual =
+                        Vm::test_function(b, test.subject.as_deref().unwrap_or(""), name, args);
+                    if (actual == *expected) == *negative {
+                        return Err(format!(
+                            "{name}({args:?}) returned {actual:?}, expected {}{expected:?}",
+                            if *negative { "not " } else { "" }
+                        ));
+                    }
+                }
+                _ => session
+                    .as_mut()
+                    .ok_or("render a component first")?
+                    .step(step, &mut vec![])?,
+            }
+            Ok(())
+        })();
+        result.map_err(|e: String| format!("step {}: {e}", i + 1))?;
+    }
+    Ok(())
+}
+
+struct TestSession {
+    vm: Vm,
+    queries: BTreeSet<String>,
+    pending: BTreeMap<u32, CommandInvoke>,
+    legacy: bool,
+    subject: Option<String>,
+}
+
+impl TestSession {
+    fn new(
+        b: Bundle,
+        route: &Option<String>,
+        target: Target,
+        legacy: bool,
+        subject: Option<&str>,
+    ) -> Self {
+        let route = Route {
+            path: route.clone().unwrap_or_else(|| "/".into()),
+            params: Default::default(),
+        };
+        let (vm, batch) = Vm::inspected(b, route, target);
+        let mut s = Self {
+            vm,
+            queries: BTreeSet::new(),
+            pending: BTreeMap::new(),
+            legacy,
+            subject: subject.map(str::to_owned),
+        };
+        s.observe(batch);
+        s
+    }
+    fn observe(&mut self, batch: OutputBatch) {
+        for d in batch.demands {
+            match d {
+                DemandOp::Subscribe {
+                    kind: DemandKind::Query,
+                    demand_id,
+                    ..
+                }
+                | DemandOp::Refresh { demand_id, .. } => {
+                    self.queries.insert(demand_id);
+                }
+                DemandOp::Unsubscribe { demand_id } => {
+                    self.queries.remove(&demand_id);
+                }
+                _ => {}
+            }
+        }
+        for c in batch.commands {
+            self.pending.insert(c.command_id, c);
+        }
+    }
+    fn dispatch(&mut self, event: InputEvent) {
+        let batch = self.vm.dispatch(event);
+        self.observe(batch)
+    }
+    fn demand(&self, c: &TestCall) -> Option<(&str, DemandKind)> {
+        self.vm
+            .active_demands
+            .iter()
+            .find(|(id, d)| {
+                d.source == c.source
+                    && d.query == c.op
+                    && d.args == c.args
+                    && (d.kind == DemandKind::Stream || self.queries.contains(*id))
+            })
+            .map(|(id, d)| (id.as_str(), d.kind))
+    }
+    fn commands(&self, c: &TestCall) -> Vec<u32> {
+        self.pending
+            .values()
+            .filter(|v| v.source == c.source && v.command == c.op && v.args == c.args)
+            .map(|v| v.command_id)
+            .collect()
+    }
+    fn deliver(
+        &mut self,
+        c: &TestCall,
+        ok: bool,
+        value: Value,
+        delivery: Option<StreamDeliveryOp>,
+    ) -> Result<(), String> {
+        if let Some((id, kind)) = self.demand(c) {
+            let demand_id = id.to_owned();
+            // Legacy suites retry a failed read on the same subscription.
+            if ok || !self.legacy {
+                self.queries.remove(&demand_id);
+            }
+            if kind == DemandKind::Stream && ok {
+                self.dispatch(InputEvent::StreamDelta {
+                    demand_id,
+                    // A bare item replaces the raw value. Window/collect still accumulate
+                    // scalar deliveries. Append is explicitly a list update on the wire.
+                    op: delivery.unwrap_or_default(),
+                    value,
+                });
+            } else {
+                self.dispatch(InputEvent::DataResult {
+                    demand_id,
+                    ok,
+                    value,
+                })
+            }
+            return Ok(());
+        }
+        let ids = self.commands(c);
+        match ids.as_slice() {
+            [command_id] => {
+                self.pending.remove(command_id);
+                self.dispatch(InputEvent::CommandResult { command_id: *command_id, ok, value });
+                Ok(())
+            }
+            [] => Err(format!(
+                "no outstanding request for {}.{}({:?}); check arguments or missing invalidation/refresh. Active: {:?}; pending: {:?}",
+                c.source, c.op, c.args, self.vm.active_demands, self.pending
+            )),
+            _ => Err(format!(
+                "ambiguous {}.{}: {} identical pending commands {ids:?}", c.source, c.op, ids.len()
+            )),
+        }
+    }
+
+    fn scope(&self, scopes: &[&TestPattern]) -> Result<&[Node], String> {
+        let mut nodes = self.vm.inspect();
+        for p in scopes {
+            nodes = &self.unique(nodes, p)?.children;
+        }
+        Ok(nodes)
+    }
+    fn matches(&self, node: &Node, p: &TestPattern) -> bool {
+        if node.name != p.name
+            || node.text != p.text
+            || !p
+                .props
+                .iter()
+                .all(|(k, v)| node.props.get(k).is_some_and(|actual| partial(actual, v)))
+        {
+            return false;
+        }
+        for style in &p.styles {
+            let class = self
+                .subject
+                .as_deref()
+                .and_then(|s| self.vm.bundle.get_component(s))
+                .and_then(|c| self.vm.bundle.resolve_style(c, style));
+            if !node.styles.iter().any(|id| {
+                class.map_or_else(
+                    || {
+                        self.vm
+                            .bundle
+                            .find_style(id)
+                            .is_some_and(|s| s.name == *style)
+                    },
+                    |s| s.class_name == *id,
+                )
+            }) {
+                return false;
+            }
+        }
+        if p.children.is_empty() {
+            return true;
+        }
+        let mut descendants = vec![];
+        flatten(&node.children, &mut descendants);
+        let mut iter = descendants.into_iter();
+        p.children
+            .iter()
+            .all(|child| iter.any(|n| self.matches(n, child)))
+    }
+    fn find<'a>(&self, nodes: &'a [Node], p: &TestPattern) -> Vec<&'a Node> {
+        let mut found = vec![];
+        flatten(nodes, &mut found);
+        found.retain(|n| self.matches(n, p));
+        found
+    }
+    fn unique<'a>(&self, nodes: &'a [Node], p: &TestPattern) -> Result<&'a Node, String> {
+        let found = self.find(nodes, p);
+        if let [n] = found.as_slice() {
+            Ok(n)
+        } else {
+            Err(format!(
+                "expected exactly one <{} {:?}>, found {}. Closest paths:\n{}",
+                p.name,
+                p.props,
+                found.len(),
+                paths(nodes, p)
+            ))
+        }
+    }
+    fn step<'a>(
+        &mut self,
+        step: &'a TestStep,
+        scopes: &mut Vec<&'a TestPattern>,
+    ) -> Result<(), String> {
+        use TestStep::*;
+        let nodes = self.scope(scopes)?;
+        match step {
+            Within(p, body) => {
+                self.unique(nodes, p)?;
+                scopes.push(p);
+                for (i, child) in body.iter().enumerate() {
+                    self.step(child, scopes).map_err(|e| {
+                        format!("within <{} {:?}>, step {}: {e}", p.name, p.props, i + 1)
+                    })?;
+                }
+                scopes.pop();
+            }
+            Send(event, args, p) => {
+                let node = self.unique(nodes, p)?.clone();
+                let batch = self.vm.send_test_event(&node, event, args)?;
+                self.observe(batch);
+            }
+            Check {
+                observation,
+                negative,
             } => {
-                let mut b = bundle.clone();
-                if b.get_component(component).is_none() {
-                    Err(format!("unknown component `{}`", component))
-                } else {
-                    b.entry = component.clone();
-                    let rt = Route {
-                        path: route.clone().unwrap_or_else(|| "/".into()),
-                        params: Default::default(),
-                    };
-                    let tgt = match target.as_deref() {
-                        Some(name) => b
-                            .get_port(name)
-                            .map(|p| Target {
-                                port: p.name.clone(),
-                                form: p.form.clone(),
-                                scheme: "light".into(),
-                                width: 1280,
-                                capabilities: p.capabilities.clone(),
-                                packs: Vec::new(),
-                            })
-                            .or_else(|| builtin_port(name).map(|p| p.sample_target))
-                            .unwrap_or_default(),
-                        None => Target::default(),
-                    };
-                    let (new_vm, _) = Vm::init_with_target(b, rt, tgt);
-                    vm = Some(new_vm);
-                    Ok(())
-                }
-            }
-            TestStep::Expect { text } => {
-                let Some(ref v) = vm else {
-                    return fail(test, step_idx, "must call `render <Component>` before `expect`");
-                };
-                let visible = collect_visible_text(&v.rendered);
-                if visible.contains(text) {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "expected rendered text to contain {:?}, got:\n{}",
-                        text, visible
-                    ))
-                }
-            }
-            TestStep::ExpectNot { text } => {
-                let Some(ref v) = vm else {
-                    return fail(test, step_idx, "must call `render <Component>` before `expect_not`");
-                };
-                let visible = collect_visible_text(&v.rendered);
-                if !visible.contains(text) {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "expected rendered text NOT to contain {:?}, got:\n{}",
-                        text, visible
-                    ))
-                }
-            }
-            TestStep::ExpectRendersLte { max } => {
-                let Some(ref v) = vm else {
-                    return fail(test, step_idx, "must call `render <Component>` before `expect_renders`");
-                };
-                if v.stats.executed_component_renders <= *max {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "expected executed_component_renders <= {}, got {}",
-                        max, v.stats.executed_component_renders
-                    ))
-                }
-            }
-            TestStep::Click { label } => {
-                let Some(ref mut v) = vm else {
-                    return fail(test, step_idx, "must call `render <Component>` before `click`");
-                };
-                match find_clickable_by_label(&v.rendered, label) {
-                    Some(node_id) => {
-                        v.dispatch(InputEvent::UserEvent {
-                            node_id,
-                            event: "click".into(),
-                            payload: Value::Null,
-                        });
-                        Ok(())
+                let (pass, details) = match observation {
+                    TestObservation::Pattern(p, count) => {
+                        let n = self.find(nodes, p).len();
+                        if count.map_or(n > 0, |c| c == n) != *negative {
+                            return Ok(());
+                        }
+                        return Err(format!(
+                            "expected {}<{} {:?}> count {}, found {n}. Closest paths:\n{}",
+                            if *negative { "not " } else { "" },
+                            p.name,
+                            p.props,
+                            count.map_or_else(|| ">= 1".to_owned(), |c| c.to_string()),
+                            paths(nodes, p)
+                        ));
                     }
-                    None => Err(format!(
-                        "could not find clickable element matching {:?} in:\n{}",
-                        label,
-                        collect_visible_text(&v.rendered)
-                    )),
-                }
-            }
-            TestStep::Input { label, value } => {
-                let Some(ref mut v) = vm else {
-                    return fail(test, step_idx, "must call `render <Component>` before `input`");
-                };
-                match find_input_by_label(&v.rendered, label) {
-                    Some(node_id) => {
-                        v.dispatch(InputEvent::UserEvent {
-                            node_id,
-                            event: "input".into(),
-                            payload: Value::String(value.clone()),
-                        });
-                        Ok(())
+                    TestObservation::Request(c) => (
+                        self.demand(c).is_some() || !self.commands(c).is_empty(),
+                        format!(
+                            "outstanding queries {:?}, active {:?}, pending {:?}",
+                            self.queries, self.vm.active_demands, self.pending
+                        ),
+                    ),
+                    TestObservation::Event(name, args) => (
+                        self.vm
+                            .emissions()
+                            .iter()
+                            .any(|(e, a)| e.eq_ignore_ascii_case(name) && a == args),
+                        format!("emitted {:?}", self.vm.emissions()),
+                    ),
+                    TestObservation::Function(name, args, v) => {
+                        let actual = Vm::test_function(
+                            &self.vm.bundle,
+                            self.subject.as_deref().unwrap_or(""),
+                            name,
+                            args,
+                        );
+                        (actual == *v, format!("got {actual:?}"))
                     }
-                    None => Err(format!("could not find Input matching {:?}", label)),
+                };
+                if pass == *negative {
+                    return Err(format!(
+                        "expected {}{observation:?}, {details}",
+                        if *negative { "not " } else { "" }
+                    ));
                 }
             }
-            TestStep::Submit => {
-                let Some(ref mut v) = vm else {
-                    return fail(test, step_idx, "must call `render <Component>` before `submit`");
+            Expect { text } | ExpectNot { text } => {
+                let mut all = vec![];
+                flatten(nodes, &mut all);
+                let found = if self.legacy && scopes.is_empty() {
+                    collect_visible_text(&self.vm.rendered).contains(text)
+                } else {
+                    all.iter().any(|n| n.text.as_ref() == Some(text))
                 };
-                match find_node_with_event(&v.rendered, "submit") {
-                    Some(node_id) => {
-                        v.dispatch(InputEvent::UserEvent {
-                            node_id,
-                            event: "submit".into(),
-                            payload: Value::Null,
-                        });
-                        Ok(())
-                    }
-                    None => Err("could not find element with onSubmit handler".into()),
+                if found == matches!(step, ExpectNot { .. }) {
+                    return Err(format!(
+                        "failed {step:?}; rendered text: {:?}",
+                        all.iter()
+                            .filter_map(|n| n.text.as_ref())
+                            .collect::<Vec<_>>()
+                    ));
                 }
             }
-            TestStep::Shortcut { spec } => {
-                let Some(ref mut v) = vm else {
-                    return fail(test, step_idx, "must call `render <Component>` before `shortcut`");
-                };
-                let lid = v
+            Deliver {
+                call,
+                value,
+                ok,
+                delivery,
+            } => self.deliver(call, *ok, value.clone(), *delivery)?,
+            SetTarget(name, packs) => self.dispatch(InputEvent::TargetChanged {
+                target: profile(&self.vm.bundle, Some(name), packs)?,
+            }),
+            Navigate { path } => self.dispatch(InputEvent::RouteChanged {
+                route: Route {
+                    path: path.clone(),
+                    params: Default::default(),
+                },
+            }),
+            Shortcut { spec } => {
+                let ids: Vec<_> = self
+                    .vm
                     .active_listeners
                     .iter()
-                    .find(|(_, l)| l.kind == "shortcut" && l.spec.as_deref() == Some(spec.as_str()))
-                    .map(|(id, _)| id.clone());
-                match lid {
-                    Some(listener_id) => {
-                        v.dispatch(InputEvent::HostEvent {
-                            listener_id,
-                            payload: Value::Null,
-                        });
-                        Ok(())
-                    }
-                    None => Err(format!("no active shortcut listener for {:?}", spec)),
-                }
+                    .filter(|(_, l)| l.kind == "shortcut" && l.spec.as_ref() == Some(spec))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                let [id] = ids.as_slice() else {
+                    return Err(format!("expected one shortcut {spec}, found {}", ids.len()));
+                };
+                self.dispatch(InputEvent::HostEvent {
+                    listener_id: id.clone(),
+                    payload: Value::Null,
+                })
             }
-            TestStep::Provide {
+            // Compatibility statements for pre-pattern test suites.
+            Click { .. } | Input { .. } | Submit => {
+                let tree = &self.vm.rendered;
+                let (event, id, payload) = match step {
+                    Click { label } => ("click", find_clickable_by_label(tree, label), Value::Null),
+                    Input { label, value } => (
+                        "input",
+                        find_input_by_label(tree, label),
+                        Value::String(value.clone()),
+                    ),
+                    _ => ("submit", find_node_with_event(tree, "submit"), Value::Null),
+                };
+                self.dispatch(InputEvent::UserEvent {
+                    node_id: id.ok_or_else(|| format!("no target for {step:?}"))?,
+                    event: event.into(),
+                    payload,
+                });
+            }
+            Provide {
                 source,
                 query,
                 args,
                 ok,
                 value,
-            } => {
-                let Some(ref mut v) = vm else {
-                    return fail(test, step_idx, "must call `render <Component>` before `provide`");
-                };
-                let demand_id = make_demand_id(source, query, args);
-                v.dispatch(InputEvent::DataResult {
-                    demand_id,
-                    ok: *ok,
-                    value: value.clone(),
-                });
-                Ok(())
-            }
-            TestStep::Stream {
+            } => self.deliver(
+                &TestCall {
+                    source: source.clone(),
+                    op: query.clone(),
+                    args: args.clone(),
+                },
+                *ok,
+                value.clone(),
+                None,
+            )?,
+            Stream {
                 source,
                 stream,
                 args,
                 value,
-            } => {
-                let Some(ref mut v) = vm else {
-                    return fail(test, step_idx, "must call `render <Component>` before `stream`");
-                };
-                let demand_id = make_demand_id(source, stream, args);
-                v.dispatch(InputEvent::StreamDelta {
-                    demand_id,
-                    op: StreamDeliveryOp::Append,
-                    value: value.clone(),
-                });
-                Ok(())
-            }
-            TestStep::Reply {
+            } => self.deliver(
+                &TestCall {
+                    source: source.clone(),
+                    op: stream.clone(),
+                    args: args.clone(),
+                },
+                true,
+                value.clone(),
+                Some(StreamDeliveryOp::Append),
+            )?,
+            Reply {
                 source,
                 command,
                 ok,
                 value,
             } => {
-                let Some(ref mut v) = vm else {
-                    return fail(test, step_idx, "must call `render <Component>` before `reply`");
-                };
-                let pending = v
-                    .pending_command_list()
-                    .into_iter()
+                let command_id = self
+                    .pending
+                    .values()
                     .rev()
-                    .find(|(_, s, c)| s == source && c == command);
-                match pending {
-                    Some((command_id, _, _)) => {
-                        v.dispatch(InputEvent::CommandResult {
-                            command_id,
-                            ok: *ok,
-                            value: value.clone(),
-                        });
-                        Ok(())
-                    }
-                    None => Err(format!(
-                        "no pending command `{}.{}` to reply to",
-                        source, command
-                    )),
+                    .find(|c| c.source == *source && c.command == *command)
+                    .ok_or_else(|| format!("no pending command {source}.{command}"))?
+                    .command_id;
+                self.pending.remove(&command_id);
+                self.dispatch(InputEvent::CommandResult {
+                    command_id,
+                    ok: *ok,
+                    value: value.clone(),
+                })
+            }
+            ExpectRendersLte { max } => {
+                if self.vm.stats.executed_component_renders > *max {
+                    return Err(format!(
+                        "expected <= {max} renders, got {}",
+                        self.vm.stats.executed_component_renders
+                    ));
                 }
             }
-            TestStep::Navigate { path } => {
-                let Some(ref mut v) = vm else {
-                    return fail(test, step_idx, "must call `render <Component>` before `navigate`");
-                };
-                v.dispatch(InputEvent::RouteChanged {
-                    route: Route {
-                        path: path.clone(),
-                        params: Default::default(),
-                    },
-                });
-                Ok(())
-            }
-        };
+            Mount { .. } | Render { .. } => return Err("cannot render inside within".into()),
+        }
+        Ok(())
+    }
+}
 
-        if let Err(msg) = res {
-            return fail(test, step_idx, &msg);
+fn partial(actual: &Value, expected: &Value) -> bool {
+    match (actual, expected) {
+        (Value::Map(a), Value::Map(e)) => e
+            .iter()
+            .all(|(k, v)| a.get(k).is_some_and(|x| partial(x, v))),
+        (Value::List(a), Value::List(e)) => {
+            a.len() == e.len() && a.iter().zip(e).all(|(x, y)| partial(x, y))
+        }
+        _ => actual == expected,
+    }
+}
+fn flatten<'a>(nodes: &'a [Node], out: &mut Vec<&'a Node>) {
+    for n in nodes {
+        out.push(n);
+        flatten(&n.children, out)
+    }
+}
+fn paths(nodes: &[Node], p: &TestPattern) -> String {
+    fn walk(
+        nodes: &[Node],
+        prefix: &str,
+        p: &TestPattern,
+        exact: &mut Vec<String>,
+        other: &mut Vec<String>,
+    ) {
+        for n in nodes {
+            if n.text.is_some() {
+                continue;
+            }
+            let summary = n
+                .props
+                .iter()
+                .filter(|(_, v)| !matches!(v, Value::Null))
+                .map(|(k, v)| format!("{k}={v:?}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let path = format!("{prefix}<{} {}>", n.name, summary);
+            if p.name == n.name {
+                exact.push(path.clone())
+            } else if other.len() < 6 {
+                other.push(path.clone())
+            }
+            if exact.len() >= 8 {
+                return;
+            }
+            walk(&n.children, &format!("{path} / "), p, exact, other)
         }
     }
-
-    TestOutcome {
-        name: test.name.clone(),
-        passed: true,
-        error: None,
-    }
+    let (mut exact, mut other) = (vec![], vec![]);
+    walk(nodes, "", p, &mut exact, &mut other);
+    if exact.is_empty() { other } else { exact }.join("\n")
 }
-
-fn fail(test: &TestDef, step_idx: usize, msg: &str) -> TestOutcome {
-    TestOutcome {
-        name: test.name.clone(),
-        passed: false,
-        error: Some(format!("step {}: {}", step_idx + 1, msg)),
-    }
-}
-
 fn collect_visible_text(nodes: &[RenderedNode]) -> String {
     let mut parts = Vec::new();
     for n in nodes {

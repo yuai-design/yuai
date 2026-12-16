@@ -2,7 +2,7 @@ use crate::value::Value;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const BUNDLE_VERSION: u16 = 11;
+pub const BUNDLE_VERSION: u16 = 12;
 
 /// Language-owned semantic attributes (`yuai:*`) valid on any component across any target.
 /// Targets translate these to native accessibility, testing, tooltip, and focus APIs.
@@ -215,12 +215,70 @@ pub struct StoreDef {
 /// Declarative first-class test block (`test "name" { ... }`) executed by `yuai test`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestDef {
+    #[serde(default)]
+    pub subject: Option<String>,
     pub name: String,
     pub steps: Vec<TestStep>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestPattern {
+    pub name: String,
+    pub styles: Vec<String>,
+    pub props: BTreeMap<String, Value>,
+    pub children: Vec<TestPattern>,
+    pub text: Option<String>,
+}
+
+#[cfg(feature = "compiler")]
+impl TestPattern {
+    pub(crate) fn component(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            styles: vec![],
+            props: BTreeMap::new(),
+            children: vec![],
+            text: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestCall {
+    pub source: String,
+    pub op: String,
+    pub args: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TestObservation {
+    Pattern(TestPattern, Option<usize>),
+    Request(TestCall),
+    Event(String, Vec<Value>),
+    Function(String, Vec<Value>, Value),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TestStep {
+    Mount {
+        root: TestPattern,
+        target: Option<String>,
+        packs: Vec<String>,
+        route: Option<String>,
+    },
+    Within(TestPattern, Vec<TestStep>),
+    Send(String, Vec<Value>, TestPattern),
+    SetTarget(String, Vec<String>),
+    Check {
+        observation: TestObservation,
+        negative: bool,
+    },
+    Deliver {
+        call: TestCall,
+        value: Value,
+        ok: bool,
+        delivery: Option<crate::protocol::StreamDeliveryOp>,
+    },
     Render {
         component: String,
         route: Option<String>,

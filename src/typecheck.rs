@@ -1,3 +1,5 @@
+mod tests_dsl;
+
 use crate::ir::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -126,6 +128,7 @@ pub fn typecheck(bundle: &Bundle) -> Result<(), Vec<TypeError>> {
         check_ui_nodes(bundle, comp, &derived_names, &comp_env, &comp.render, &mut errors);
     }
 
+    tests_dsl::check(bundle, &mut errors);
     if errors.is_empty() {
         Ok(())
     } else {

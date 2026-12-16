@@ -640,19 +640,7 @@ fn compile_parsed_modules(
             merged_components.push(c);
         }
         for mut t in pm.tests {
-            for step in &mut t.steps {
-                match step {
-                    TestStep::Render { component, .. } => {
-                        *component = resolve_name(component, &scope);
-                    }
-                    TestStep::Provide { source, .. }
-                    | TestStep::Stream { source, .. }
-                    | TestStep::Reply { source, .. } => {
-                        *source = resolve_name(source, &scope);
-                    }
-                    _ => {}
-                }
-            }
+            tests_dsl::resolve(&mut t, &scope, &component_symbols);
             merged_tests.push(t);
         }
     }
@@ -1348,6 +1336,8 @@ fn resolve_ui_scopes(
     }
 }
 
+mod tests_dsl;
+
 struct Parser<'a> {
     src: &'a str,
     bytes: &'a [u8],
@@ -1562,8 +1552,8 @@ impl<'a> Parser<'a> {
                 "port" => ports.push(self.parse_port_def(false)?),
                 "pack" => ports.push(self.parse_port_def(true)?),
                 "source" => sources.push(self.parse_source()?),
-                "component" => components.push(self.parse_component()?),
-                "test" => tests.push(self.parse_test_def()?),
+                "component" => components.push(self.parse_component(&mut tests)?),
+                "test" => tests.push(self.parse_test_def(None)?),
                 other => return self.err(format!("unexpected top-level keyword '{}'", other)),
             }
         }
@@ -1708,133 +1698,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_test_def(&mut self) -> Result<TestDef, CompileError> {
-        let name = self.parse_raw_string()?;
-        self.expect_str("{")?;
-        let mut steps = Vec::new();
-        loop {
-            self.skip_ws();
-            if self.consume_str("}") {
-                break;
-            }
-            let kw = self.parse_ident()?;
-            match kw.as_str() {
-                "render" => {
-                    let mut component = self.parse_ident()?;
-                    while self.consume_str("::") {
-                        component = format!("{}::{}", component, self.parse_ident()?);
-                    }
-                    let mut route = None;
-                    let mut target = None;
-                    loop {
-                        let save = (self.pos, self.line, self.col);
-                        if let Ok(opt) = self.parse_ident() {
-                            if opt == "route" {
-                                route = Some(self.parse_raw_string()?);
-                                continue;
-                            } else if opt == "target" {
-                                target = Some(self.parse_ident()?);
-                                continue;
-                            }
-                        }
-                        self.pos = save.0;
-                        self.line = save.1;
-                        self.col = save.2;
-                        break;
-                    }
-                    steps.push(TestStep::Render {
-                        component,
-                        route,
-                        target,
-                    });
-                }
-                "expect" => {
-                    let text = self.parse_raw_string()?;
-                    steps.push(TestStep::Expect { text });
-                }
-                "expect_not" => {
-                    let text = self.parse_raw_string()?;
-                    steps.push(TestStep::ExpectNot { text });
-                }
-                "expect_renders" => {
-                    self.expect_str("<=")?;
-                    let max = self.parse_u32_px()? as usize;
-                    steps.push(TestStep::ExpectRendersLte { max });
-                }
-                "click" => {
-                    let label = self.parse_raw_string()?;
-                    steps.push(TestStep::Click { label });
-                }
-                "input" => {
-                    let label = self.parse_raw_string()?;
-                    let value = self.parse_raw_string()?;
-                    steps.push(TestStep::Input { label, value });
-                }
-                "submit" => steps.push(TestStep::Submit),
-                "shortcut" => {
-                    let spec = self.parse_raw_string()?;
-                    steps.push(TestStep::Shortcut { spec });
-                }
-                "provide" | "provide_err" => {
-                    let ok = kw == "provide";
-                    let source = self.parse_ident()?;
-                    self.expect_str(".")?;
-                    let query = self.parse_ident()?;
-                    let args = if self.peek_ws_char() == Some('(') {
-                        self.parse_test_named_values()?
-                    } else {
-                        std::collections::BTreeMap::new()
-                    };
-                    let value = self.parse_test_value()?;
-                    steps.push(TestStep::Provide {
-                        source,
-                        query,
-                        args,
-                        ok,
-                        value,
-                    });
-                }
-                "stream" => {
-                    let source = self.parse_ident()?;
-                    self.expect_str(".")?;
-                    let stream = self.parse_ident()?;
-                    let args = if self.peek_ws_char() == Some('(') {
-                        self.parse_test_named_values()?
-                    } else {
-                        std::collections::BTreeMap::new()
-                    };
-                    let value = self.parse_test_value()?;
-                    steps.push(TestStep::Stream {
-                        source,
-                        stream,
-                        args,
-                        value,
-                    });
-                }
-                "reply" | "reply_err" => {
-                    let ok = kw == "reply";
-                    let source = self.parse_ident()?;
-                    self.expect_str(".")?;
-                    let command = self.parse_ident()?;
-                    let value = self.parse_test_value()?;
-                    steps.push(TestStep::Reply {
-                        source,
-                        command,
-                        ok,
-                        value,
-                    });
-                }
-                "navigate" => {
-                    let path = self.parse_raw_string()?;
-                    steps.push(TestStep::Navigate { path });
-                }
-                other => return self.err(format!("unknown test step '{}'", other)),
-            }
-            let _ = self.consume_str(";");
-        }
-        Ok(TestDef { name, steps })
-    }
-
     fn parse_test_named_values(
         &mut self,
     ) -> Result<std::collections::BTreeMap<String, Value>, CompileError> {
@@ -1848,7 +1711,9 @@ impl<'a> Parser<'a> {
             let k = self.parse_ident()?;
             self.expect_str(":")?;
             let v = self.parse_test_value()?;
-            map.insert(k, v);
+            if map.insert(k.clone(), v).is_some() {
+                return self.err(format!("duplicate test argument or field `{k}`"));
+            }
             if !self.consume_str(",") {
                 self.expect_str(")")?;
                 break;
@@ -1888,7 +1753,9 @@ impl<'a> Parser<'a> {
                 };
                 self.expect_str(":")?;
                 let v = self.parse_test_value()?;
-                map.insert(k, v);
+                if map.insert(k.clone(), v).is_some() {
+                    return self.err(format!("duplicate test argument or field `{k}`"));
+                }
                 if !self.consume_str(",") {
                     self.expect_str("}")?;
                     break;
@@ -2728,7 +2595,7 @@ impl<'a> Parser<'a> {
         Ok(params)
     }
 
-    fn parse_component(&mut self) -> Result<ComponentDef, CompileError> {
+    fn parse_component(&mut self, tests: &mut Vec<TestDef>) -> Result<ComponentDef, CompileError> {
         let name = self.parse_ident()?;
         self.expect_str("{")?;
         let mut properties = Vec::new();
@@ -2746,6 +2613,7 @@ impl<'a> Parser<'a> {
             }
             let kw = self.parse_ident()?;
             match kw.as_str() {
+                "test" => tests.push(self.parse_test_def(Some(&name))?),
                 "property" => {
                     let decl = self.parse_state_decl()?;
                     properties.push(decl);

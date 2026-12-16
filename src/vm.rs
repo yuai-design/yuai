@@ -1,3 +1,5 @@
+#[cfg(feature = "compiler")]
+pub(crate) mod inspection;
 use crate::ir::*;
 use crate::protocol::*;
 use crate::signing::{self, VerifyError};
@@ -104,6 +106,8 @@ pub struct Vm {
     dirty_signals: BTreeSet<SignalKey>,
     dep_stack: Vec<BTreeSet<SignalKey>>,
     has_rendered: bool,
+    #[cfg(feature = "compiler")]
+    inspection: Option<Box<inspection::Inspection>>,
 }
 
 #[derive(Debug, Clone)]
@@ -157,7 +161,13 @@ impl Vm {
 
     /// Initialize a fresh VM with an explicit output port `Target` descriptor.
     pub fn init_with_target(bundle: Bundle, route: Route, target: Target) -> (Self, OutputBatch) {
-        let mut vm = Self {
+        let mut vm = Self::new_unrendered(bundle, route, target);
+        let batch = vm.reconcile(Vec::new(), Vec::new(), Vec::new());
+        (vm, batch)
+    }
+
+    fn new_unrendered(bundle: Bundle, route: Route, target: Target) -> Self {
+        Self {
             bundle,
             route,
             target,
@@ -181,9 +191,9 @@ impl Vm {
             dirty_signals: BTreeSet::new(),
             dep_stack: Vec::new(),
             has_rendered: false,
-        };
-        let batch = vm.reconcile(Vec::new(), Vec::new(), Vec::new());
-        (vm, batch)
+            #[cfg(feature = "compiler")]
+            inspection: None,
+        }
     }
 
     /// Core ABI 2: Restore a VM from an immutable bundle and a serialized snapshot (.ysnap).
@@ -213,6 +223,8 @@ impl Vm {
             dirty_signals: BTreeSet::new(),
             dep_stack: Vec::new(),
             has_rendered: false,
+            #[cfg(feature = "compiler")]
+            inspection: None,
         };
         // Rebuild ephemeral handlers, stream consumers, and component dependency caches
         let mut collectors = RenderCollectors::default();
@@ -809,6 +821,10 @@ impl Vm {
         }
 
         let mut collectors = RenderCollectors::default();
+        #[cfg(feature = "compiler")]
+        if let Some(trace) = &mut self.inspection {
+            trace.nodes.clear();
+        }
         let new_tree = self.render_entry(&mut collectors, &dirty_instances);
         self.install_collectors(&collectors);
         self.has_rendered = true;
@@ -871,6 +887,10 @@ impl Vm {
     }
 
     fn gc_unmounted(&mut self, visited_instances: &BTreeSet<String>) {
+        #[cfg(feature = "compiler")]
+        if let Some(trace) = &mut self.inspection {
+            trace.cache.retain(|path, _| visited_instances.contains(path));
+        }
         self.instance_state
             .retain(|k, _| visited_instances.contains(k));
         self.component_cache
@@ -998,11 +1018,17 @@ impl Vm {
                     out_collectors
                         .descendants
                         .extend(cached.descendant_instances);
+                    #[cfg(feature = "compiler")]
+                    if let Some(trace) = &mut self.inspection {
+                        trace.nodes.extend_from_slice(&trace.cache[instance_path]);
+                    }
                     return cached.rendered;
                 }
             }
         }
 
+        #[cfg(feature = "compiler")]
+        let start = self.inspection.as_ref().map(|i| i.nodes.len());
         self.stats.executed_component_renders += 1;
         let mut sub_collectors = RenderCollectors::default();
         sub_collectors.descendants.insert(instance_path.to_string());
@@ -1048,6 +1074,10 @@ impl Vm {
             }
         }
 
+        #[cfg(feature = "compiler")]
+        if let (Some(trace), Some(start)) = (&mut self.inspection, start) {
+            trace.cache.insert(instance_path.to_owned(), trace.nodes[start..].to_vec());
+        }
         self.component_cache.insert(
             instance_path.to_string(),
             ComponentCache {
@@ -1220,6 +1250,8 @@ impl Vm {
     ) {
         let mut dummy_cmds = Vec::new();
         let mut dummy_routes = Vec::new();
+        #[cfg(feature = "compiler")]
+        let start = self.inspection.as_ref().map_or(0, |i| i.nodes.len());
         match node {
             UiNode::TextStatic(s) => {
                 let id = self.alloc_stable_id(node_path);
@@ -1704,6 +1736,10 @@ impl Vm {
                         default_nodes,
                         named_nodes,
                     };
+                    #[cfg(feature = "compiler")]
+                    let boundary = self.inspection.as_mut().map(|trace| {
+                        trace.component(&child_path, &child_props, &child_parent_events, name, &fwd_classes)
+                    });
                     let mut rendered = self.render_component_instance(
                         &child_comp,
                         &child_path,
@@ -1717,6 +1753,10 @@ impl Vm {
                         collectors,
                         dirty_instances,
                     );
+                    #[cfg(feature = "compiler")]
+                    if let (Some(trace), Some(boundary)) = (&mut self.inspection, boundary) {
+                        trace.finish(start, boundary);
+                    }
                     out.append(&mut rendered);
                 } else if let Some(widget_def) = self.bundle.get_widget(name).cloned() {
                     self.record_dep(SignalKey::Target);
@@ -1818,6 +1858,8 @@ impl Vm {
                                     slot_attrs.insert("name".into(), slot_name.clone());
                                     let mut slot_props = BTreeMap::new();
                                     slot_props.insert("name".into(), Value::String(slot_name.clone()));
+                                    #[cfg(feature = "compiler")]
+                                    let slot_start = self.inspection.as_ref().map_or(0, |i| i.nodes.len());
                                     let inner = self.render_nodes(
                                         comp,
                                         instance_path,
@@ -1829,6 +1871,10 @@ impl Vm {
                                         collectors,
                                         dirty_instances,
                                     );
+                                    #[cfg(feature = "compiler")]
+                                    if let Some(trace) = &mut self.inspection {
+                                        trace.slot(slot_start, slot_name);
+                                    }
                                     rendered_children.push(RenderedNode::Element {
                                         id: slot_id,
                                         tag: "Slot".into(),
@@ -1874,6 +1920,10 @@ impl Vm {
                             events: event_names,
                             children: rendered_children,
                         });
+                        #[cfg(feature = "compiler")]
+                        if let Some(trace) = &mut self.inspection {
+                            trace.surface(start, name, out.last().unwrap());
+                        }
                     }
                 }
             }
@@ -1928,6 +1978,15 @@ impl Vm {
                 }
             }
             UiNode::SlotFill { .. } => {}
+        }
+        #[cfg(feature = "compiler")]
+        if let Some(trace) = &mut self.inspection {
+            match node {
+                UiNode::TextStatic(_) | UiNode::TextExpr(_) => trace.surface(start, "", out.last().unwrap()),
+                UiNode::Element { tag, .. } => trace.surface(start, tag, out.last().unwrap()),
+                UiNode::Slot { name } if slot.is_some() => trace.slot(start, name.as_deref().unwrap_or("default")),
+                _ => {}
+            }
         }
     }
 
@@ -2519,6 +2578,12 @@ impl Vm {
                 Op::EmitEvent { event, arg_count } => {
                     let start = stack.len().saturating_sub(*arg_count);
                     let args: Vec<Value> = stack.drain(start..).collect();
+                    #[cfg(feature = "compiler")]
+                    if let Some(trace) = &mut self.inspection {
+                        if trace.subject.as_deref() == Some(instance_path) {
+                            trace.events.push((event.clone(), args.clone()));
+                        }
+                    }
                     let payload = match args.len() {
                         0 => Value::Null,
                         1 => args.into_iter().next().unwrap(),
