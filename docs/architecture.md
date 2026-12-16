@@ -10,12 +10,12 @@ A Yuai application has **zero awareness of HTTP, databases, the DOM, or native O
   INPUT PORTS                                           OUTPUT PORTS
   ───────────                                           ────────────
   • DataResult / StreamDelta (queries & streams) ──┐       ┌──▶  • UI Patches (HTML / DOM / Native)
-  • UserEvent / HostEvent (UI & shortcuts)       ──┼─▶ VM ─┼──▶  • Demand Ops (Subscribe / Unsubscribe)
+  • UserEvent / HostEvent (UI & shortcuts)       ──┼─▶ VM ─┼──▶  • Demand Ops (Subscribe / Refresh / Unsubscribe)
   • CommandResult (mutation acks)                ──┤       ├──▶  • Command Invocations (side-effect intents)
   • RouteChanged / TargetChanged                 ──┘       └──▶  • Listener & Navigation Intents
 ```
 
-Because the VM is pure and sandboxed, the **exact same bytecode bundle (`.ybc`)** runs identically on the server, in the browser via Wasm (`yuai_bg.wasm`), and inside native desktop/mobile/terminal apps via the Rust API or C ABI (`libyuai`). Only the host source and target bindings change.
+With the same bundle, initial route, target and ordered inputs, the VM produces deterministic batches. Replaying a session includes provider replies. A different device profile can select a different branch.
 
 ## 2. Universal VM + Bytecode + Lossless JSON
 
@@ -25,13 +25,13 @@ Instead of compiling each app to its own Wasm or native binary:
   - `app.css` — statically extracted scoped stylesheet with native `@media` lowering.
   - `app.manifest.json` — summary manifest for host tooling.
 - `yuai to-json` exports **any** `.yuai` file (app, module, `.port.yuai`, or `.pack.yuai`) or `.ybc` bundle to lossless JSON so external tools and drivers can read only the fields they need without parsing Yuai.
-- The **Yuai VM** executes any `.ybc` or JSON bundle with fine-grained signal dependency tracking, selective component re-rendering, stable keyed node IDs, and automatic unmounted state garbage collection.
+- Rust accepts full bundle JSON through `Bundle::from_json`. C and Wasm constructors take binary bundles. Use `yuai spec` for the version 2 binding contract and `yuai to-json --port-only` for a single port schema. A schema-only export omits executable adapters.
 
 ## 3. Direct-Binding Target Manifests, Add-On Packs & `yuai:*` Protocols
 
 - **Direct Platform Surfaces (`.port.yuai`)**: Every target ships a single-file `.port.yuai` manifest (plus companion `.port.json`) declaring its **real native components** (including lowercase elements like `<web::img />`, `<web::div />`, `<gpui::div />`, and PascalCase native views like `<gtk4::Box />`, `<ios::VStack />`, `<android::Column />`, `<winui::StackPanel />`, `<tui::Block />`), `global property`/`global event` contracts, semantic `protocols`, typed `style_type` value grammars (`dimension(...)`, `number(min..max)`, `color`, enum unions), reusable `style_group` blocks, and portable `module std` adapters.
 - **Add-On Library Packs (`.pack.yuai`)**: UI frameworks and widget libraries ship as `pack <name> for <target>` (e.g., `adwaita` for `gtk4`, `material3` for `android`, `garnet_charts` for `garnet`) and attach via `[targets.<name>]` (`base = ...`, `packs = [...]`) in `yuai.toml`. Guard pack-only UI with `when target { pack(adwaita) => ... }`.
-- **Target Sovereignty vs. `yuai:*` Semantic Protocols**: Unprefixed attributes, props, events, and styles are 100% owned by the target. Language-owned cross-platform semantics (`yuai:role`, `yuai:label`, `yuai:hint`, `yuai:live`, `yuai:expanded`, `yuai:selected`, `yuai:disabled`, `yuai:test-id`, `yuai:tooltip`, `yuai:autofocus`, `yuai:focus-trap`, `yuai:key`) are validated by Yuai across every target and translated to native ARIA/accessibility/focus APIs by each target driver.
+- **Target Sovereignty vs. `yuai:*` Semantic Protocols**: Unprefixed attributes, props, events, and styles are 100% owned by the target. Language-owned cross-platform semantics (`yuai:role`, `yuai:label`, `yuai:hint`, `yuai:live`, `yuai:expanded`, `yuai:selected`, `yuai:disabled`, `yuai:test-id`, `yuai:tooltip`, `yuai:autofocus`, `yuai:focus-trap`, `yuai:key`) are validated by Yuai across every target and need driver-specific mappings. The web focus-trap attribute is a marker. Some native drivers still read legacy accessibility keys.
 - **Static Compatibility Checking (`yuai check` / `yuai lsp`)**:
   - `E0101` — Precompiled bundle `requires` gap against a target port.
   - `E0102` / `E0103` — Style property unsupported on active target(s).
@@ -49,12 +49,16 @@ dispatch(vm, InputEvent)     -> OutputBatch
 snapshot(vm)                 -> Bytes (.ysnap, optional HMAC-SHA256 signing)
 ```
 
-### Execution Modes Supported by One ABI (On-Device & Server-Hosted)
-Because the VM speaks one uniform patch/event protocol, **server-side rendering (SSR) and server-driven native UI (SDUI)** fall out directly from the architecture—allowing both web and mobile/desktop apps to run UI construction uniformly wherever it makes the most sense:
-1. **Static & Streaming Web SSR**: Server runs the VM beside your database, resolves `demands` in parallel, feeds `DataResult`s via `dispatch`, and emits SEO-ready HTML + an optional `.ysnap` snapshot (`yuai build-static`).
-2. **Server-Hosted Kernel → Thin Web / Mobile / Desktop Shell (SDUI)**: Server hosts the VM (stateless via signed `.ysnap` or stateful per WebSocket/gRPC stream) and streams uniform UI patches to a thin browser DOM kernel or thin native SwiftUI / Jetpack Compose / GTK4 / WinUI shell—updating native mobile UIs uniformly from the server without app-store rebuilds.
-3. **Browser Wasm Hydration / Takeover**: Browser boots `yuai_bg.wasm`, calls `restore(bundle, embedded_snapshot)`, and binds DOM events locally—zero re-render, zero double-fetch.
-4. **On-Device Native Kernel**: Native target drivers (`yuai-target-swiftui`, `yuai-target-compose`, `yuai-target-gtk4`, `yuai-target-winui`, `yuai-target-gpui`, `yuai-target-garnet`, `yuai-target-ratatui`) execute the exact same `.ybc` bundle locally via Rust or C ABI (`libyuai`) for offline-first, zero-latency native rendering—and can seamlessly consume server-hydrated `.ysnap` snapshots.
+### Execution modes
+
+- **Local execution.** Bind a Rust or C-backed host to native controls, or load the browser Wasm build. Explicitly advertise supported packs on the runtime target. Keep the driver’s implemented controls and the selected manifest in sync.
+- **Web SSR.** Resolve request data with the VM and emit HTML and CSS. The static CLI uses fixtures and embeds an unsigned snapshot. Publish only public data.
+- **Remote UI.** Keep a VM per session or restore a verified snapshot for each interaction. The application supplies authorization, ordered transport, reconnect behavior and a patch or tree adapter. The current SwiftUI and Compose roots expect local hosts.
+- **Handoff.** Restore with the matching bundle. The VM rebuilds handlers and dependency information. Existing DOM nodes can stay mounted. Reconnect subscriptions, listeners and buffers in the receiving host and settle pending commands separately. Signing authenticates bytes but does not encrypt them or prevent replay.
+
+Unmount cleanup releases unused instance state and node identities. Cached demands and unbounded stream collections can still grow. Measure snapshot sizes and prefer bounded windows for long-running feeds.
+
+See the [wire protocol](https://yuai-design.github.io/docs/wire/) and [integration recipes](https://yuai-design.github.io/docs/providers/).
 
 ## 5. Language Constructs
 

@@ -19,6 +19,17 @@ YuaiVmHandle *yuai_vm_init(
     char **out_batch_json
 );
 
+YuaiVmHandle *yuai_vm_init_with_target(
+    const uint8_t *bundle_ptr,
+    size_t bundle_len,
+    const char *route_json,
+    const char *target_json,
+    char **out_batch_json
+);
+
+char *yuai_vm_set_target(YuaiVmHandle *vm, const char *target_json);
+char *yuai_vm_stats_json(const YuaiVmHandle *vm);
+
 YuaiVmHandle *yuai_vm_restore(
     const uint8_t *bundle_ptr,
     size_t bundle_len,

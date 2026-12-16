@@ -2,13 +2,15 @@
 
 A meta language for UI powered by a tiny, portable, deterministic bytecode VM (`BUNDLE_VERSION = 11`) with explicit input/output ports.
 
-Because the VM has zero I/O or platform coupling, **where your UI executes is completely decoupled from where it renders**. That makes **server-side rendering (SSR) trivial**—not just for HTML/Wasm on the web, but for **server-driven native mobile & desktop UIs** too. Run the exact same `.ybc` bundle inside an on-device kernel (iOS SwiftUI, Android Compose, macOS, GTK4, WinUI 3, GPUI, Garnet, Ratatui, or Browser Wasm) **or** inside a server-hosted kernel streaming uniform UI patches to thin client shells—and move state between them with `.ysnap` snapshots.
+The same compiled view can run beside native controls, render HTML on a server or resume in browser Wasm. A server-hosted VM can also drive a remote shell through ordered patches and events. The application supplies the transport and a compatible renderer. A matching bundle and `.ysnap` transfer VM state between hosts. Reconnect subscriptions and other external resources on arrival.
 
 Core `yuai` is **completely language- and renderer-agnostic**. It compiles `.yuai` files into compact `.ybc` bytecode bundles (or lossless JSON via `yuai to-json`), emits a structured Contract Spec JSON (`yuai spec`), runs external source codegen plugins (`yuai codegen --plugin <cmd>`), and validates direct native platform components and typed per-component style schemas (`E0101`–`E0106`).
 
 ## Ecosystem
 
 Host packages split cleanly into **source packages** (host language runtime + typed bindings) and **target packages** (rendering driver + single-file `.port.yuai` / `.pack.yuai` manifests):
+
+See the [integration matrix](https://yuai-design.github.io/docs/integrations/) for local pairings, driver limitations and remote adapter work. Manifest declarations describe component contracts. Check the driver before relying on a control or semantic mapping.
 
 ### Source Packages (Host Languages)
 - [`yuai-source-rust`](https://github.com/yuai-design/yuai-source-rust) — Rust native VM bindings & `yuai-codegen-rust`
