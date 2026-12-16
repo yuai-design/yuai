@@ -12,8 +12,15 @@ module.exports = grammar({
           $.module_declaration,
           $.target_declaration,
           $.schema_declaration,
+          $.enum_declaration,
+          $.fun_declaration,
+          $.widget_declaration,
+          $.port_declaration,
+          $.store_declaration,
+          $.theme_declaration,
           $.source_declaration,
           $.component_declaration,
+          $.test_declaration,
         ),
       ),
 
@@ -30,12 +37,74 @@ module.exports = grammar({
             $.module_declaration,
             $.target_declaration,
             $.schema_declaration,
+            $.enum_declaration,
+            $.fun_declaration,
+            $.widget_declaration,
+            $.port_declaration,
+            $.store_declaration,
+            $.theme_declaration,
             $.source_declaration,
             $.component_declaration,
+            $.test_declaration,
           ),
         ),
         "}",
       ),
+
+    enum_declaration: ($) =>
+      seq("enum", field("name", $.type_identifier), "{", commaSep($.type_identifier), "}"),
+
+    fun_declaration: ($) =>
+      seq(
+        "fun",
+        field("name", $.identifier),
+        optional($.param_list),
+        optional(seq(":", $.type_expr)),
+        "{",
+        repeat(seq(choice($.let_statement, $.assignment, $.expression), optional(";"))),
+        "}",
+      ),
+
+    let_statement: ($) => seq("let", field("name", $.identifier), "=", $.expression),
+
+    widget_declaration: ($) =>
+      seq(
+        "widget",
+        field("name", $.type_identifier),
+        "{",
+        repeat(
+          choice(
+            $.property_declaration,
+            $.event_declaration,
+            seq("fallback", "{", repeat($.ui_node), "}"),
+          ),
+        ),
+        "}",
+      ),
+
+    port_declaration: ($) =>
+      seq("port", field("name", $.identifier), "{", repeat(/[^}]+/), "}"),
+
+    store_declaration: ($) =>
+      seq("store", field("name", $.type_identifier), "{", repeat(choice($.signal_declaration, $.state_declaration, $.fun_declaration)), "}"),
+
+    theme_declaration: ($) =>
+      seq("theme", field("name", $.identifier), "{", repeat(/[^}]+/), "}"),
+
+    event_declaration: ($) =>
+      seq("event", field("name", $.identifier), optional($.param_list), optional(";")),
+
+    signal_declaration: ($) =>
+      seq(
+        "signal",
+        field("name", $.identifier),
+        optional(seq(":", $.type_expr)),
+        optional(seq("=", $.expression)),
+        optional(";"),
+      ),
+
+    test_declaration: ($) =>
+      seq("test", field("name", $.string), "{", repeat(/[^}]+/), "}"),
 
     use_declaration: ($) =>
       seq(
@@ -97,7 +166,16 @@ module.exports = grammar({
       seq("component", field("name", $.type_identifier), "{", repeat($.component_member), "}"),
 
     component_member: ($) =>
-      choice($.property_declaration, $.state_declaration, $.style_declaration, $.render_function),
+      choice(
+        $.property_declaration,
+        $.state_declaration,
+        $.signal_declaration,
+        $.event_declaration,
+        $.style_declaration,
+        $.render_function,
+        $.fun_declaration,
+        $.test_declaration,
+      ),
 
     property_declaration: ($) =>
       seq(

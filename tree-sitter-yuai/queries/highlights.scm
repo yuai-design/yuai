@@ -4,17 +4,31 @@
   "module"
   "target"
   "schema"
+  "enum"
   "source"
   "query"
   "stream"
   "command"
   "invalidates"
+  "port"
+  "widget"
+  "fallback"
+  "provides"
+  "normalizes"
+  "store"
+  "theme"
+  "pack"
+  "packs"
   "component"
   "property"
   "state"
+  "signal"
+  "event"
+  "emit"
   "style"
   "fun"
   "render"
+  "let"
   "when"
   "for"
   "of"
@@ -22,23 +36,31 @@
   "key"
   "if"
   "else"
+  "test"
+  "provide"
+  "send"
+  "within"
+  "expect"
+  "expect_not"
 ] @keyword
 
 ; Built-in target predicates
 [
-  "port"
   "form"
   "scheme"
   "supports"
   "width"
 ] @function.builtin
 
-; Async query variants
+; Async query & command variants
 [
   "Pending"
   "Stale"
   "Ready"
   "Failed"
+  "Idle"
+  "Running"
+  "Succeeded"
 ] @constructor
 
 ; Types & tags
