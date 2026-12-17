@@ -98,6 +98,61 @@ fn tokenize_shell(src: &str) -> Vec<HighlightToken> {
     out
 }
 
+fn tokenize_interpolation(src: &str, mut i: usize, out: &mut Vec<HighlightToken>) -> usize {
+    let bytes = src.as_bytes();
+    push_tok(out, "interp", "#{");
+    i += 2;
+    let expr_start = i;
+    let mut depth = 1usize;
+    let mut in_str = false;
+    while i < bytes.len() && depth > 0 {
+        if in_str {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'"' {
+                    // Legacy `\"...\"` inside `#{...}`
+                    in_str = false;
+                }
+                i += 2;
+            } else if bytes[i] == b'"' {
+                in_str = false;
+                i += 1;
+            } else {
+                let ch = src[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+        } else if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+            in_str = true;
+            i += 2;
+        } else if bytes[i] == b'"' {
+            in_str = true;
+            i += 1;
+        } else if bytes[i] == b'{' {
+            depth += 1;
+            i += 1;
+        } else if bytes[i] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+            i += 1;
+        } else {
+            let ch = src[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+    }
+    let expr_end = i;
+    if expr_end > expr_start {
+        for tok in tokenize_yuai(&src[expr_start..expr_end]) {
+            push_tok(out, &tok.kind, &tok.text);
+        }
+    }
+    if i < bytes.len() && bytes[i] == b'}' {
+        push_tok(out, "interp", "}");
+        i += 1;
+    }
+    i
+}
+
 fn tokenize_yuai(src: &str) -> Vec<HighlightToken> {
     let mut out = Vec::new();
     let bytes = src.as_bytes();
@@ -114,6 +169,12 @@ fn tokenize_yuai(src: &str) -> Vec<HighlightToken> {
             continue;
         }
 
+        // Standalone `#{...}` interpolation (e.g., inside `style` property values)
+        if bytes[i] == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            i = tokenize_interpolation(src, i, &mut out);
+            continue;
+        }
+
         // String literal with recursive `#{...}` interpolation support (including nested quotes & braces)
         if bytes[i] == b'"' {
             let mut seg_start = i;
@@ -127,56 +188,7 @@ fn tokenize_yuai(src: &str) -> Vec<HighlightToken> {
                     if i > seg_start {
                         push_tok(&mut out, "str", &src[seg_start..i]);
                     }
-                    push_tok(&mut out, "kw", "#{");
-                    i += 2;
-                    let expr_start = i;
-                    let mut depth = 1usize;
-                    let mut in_str = false;
-                    while i < bytes.len() && depth > 0 {
-                        if in_str {
-                            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                                if bytes[i + 1] == b'"' {
-                                    // Legacy `\"...\"` inside `#{...}`
-                                    in_str = false;
-                                }
-                                i += 2;
-                            } else if bytes[i] == b'"' {
-                                in_str = false;
-                                i += 1;
-                            } else {
-                                let ch = src[i..].chars().next().unwrap();
-                                i += ch.len_utf8();
-                            }
-                        } else if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                            in_str = true;
-                            i += 2;
-                        } else if bytes[i] == b'"' {
-                            in_str = true;
-                            i += 1;
-                        } else if bytes[i] == b'{' {
-                            depth += 1;
-                            i += 1;
-                        } else if bytes[i] == b'}' {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                            i += 1;
-                        } else {
-                            let ch = src[i..].chars().next().unwrap();
-                            i += ch.len_utf8();
-                        }
-                    }
-                    let expr_end = i;
-                    if expr_end > expr_start {
-                        for tok in tokenize_yuai(&src[expr_start..expr_end]) {
-                            push_tok(&mut out, &tok.kind, &tok.text);
-                        }
-                    }
-                    if i < bytes.len() && bytes[i] == b'}' {
-                        push_tok(&mut out, "kw", "}");
-                        i += 1;
-                    }
+                    i = tokenize_interpolation(src, i, &mut out);
                     seg_start = i;
                 } else if bytes[i] == b'"' {
                     i += 1;
@@ -284,11 +296,22 @@ mod tests {
         let toks = tokenize(src, "yuai");
         let joined: String = toks.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(joined, src, "tokenizer must preserve exact source text");
-        assert!(toks.iter().any(|t| t.kind == "kw" && t.text == "#{"));
-        assert!(toks.iter().any(|t| t.kind == "kw" && t.text == "}"));
+        assert!(toks.iter().any(|t| t.kind == "interp" && t.text == "#{"));
+        assert!(toks.iter().any(|t| t.kind == "interp" && t.text == "}"));
         assert!(toks.iter().any(|t| t.kind == "str" && t.text == "\"Compact\""));
         assert!(toks.iter().any(|t| t.kind == "str" && t.text == "\"Wide\""));
         assert!(toks.iter().any(|t| t.kind == "ty" && t.text == "Target"));
         assert!(toks.iter().any(|t| t.kind == "num" && t.text == "1"));
+    }
+
+    #[test]
+    fn highlights_style_interpolation_delimiters() {
+        let src = r##"style pill { color: #{active ? "#fff" : "#000"}; }"##;
+        let toks = tokenize(src, "yuai");
+        let joined: String = toks.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(joined, src);
+        assert!(toks.iter().any(|t| t.kind == "interp" && t.text == "#{"));
+        assert!(toks.iter().any(|t| t.kind == "interp" && t.text == "}"));
+        assert!(toks.iter().any(|t| t.kind == "str" && t.text == "\"#fff\""));
     }
 }
