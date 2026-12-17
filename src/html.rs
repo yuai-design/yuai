@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use crate::ir::{Bundle, PortDef, StyleProp, StyleValue, TargetDef, TargetPredicate};
 use crate::protocol::RenderedNode;
 use base64::Engine;
@@ -234,12 +235,15 @@ fn lower_web_media(pred: &TargetPredicate, named: &[TargetDef], ports: &[PortDef
     }
 }
 
-/// Map portable UI primitives and direct `web::*` components to semantic HTML tags (+ optional default class/style).
-fn map_tag(tag: &str) -> (&str, Option<&'static str>) {
+/// Map portable UI primitives, `web::*`, and pack components (`pack::Name` -> `<pack-name>`) to semantic HTML tags.
+fn map_tag(tag: &str) -> (Cow<'_, str>, Option<&'static str>) {
     if let Some(native_html) = tag.strip_prefix("web::") {
-        return (native_html, None);
+        return (Cow::Borrowed(native_html), None);
     }
-    match tag {
+    if tag.contains("::") {
+        return (Cow::Owned(tag.replace("::", "-").to_ascii_lowercase()), None);
+    }
+    let mapped = match tag {
         "Box" => ("div", None),
         "Column" => ("div", Some("display: flex; flex-direction: column")),
         "Row" => ("div", Some("display: flex; flex-direction: row")),
@@ -263,7 +267,8 @@ fn map_tag(tag: &str) -> (&str, Option<&'static str>) {
         "ScrollView" => ("div", Some("overflow: auto")),
         "VirtualList" => ("div", Some("overflow: auto")),
         other => (other, None),
-    }
+    };
+    (Cow::Borrowed(mapped.0), mapped.1)
 }
 
 /// Render a VM's current node tree to HTML with `data-y` anchors for hydration & delta patching.
@@ -381,7 +386,7 @@ fn render_node_html(node: &RenderedNode, out: &mut String) {
         } => {
             let (html_tag, default_style) = map_tag(tag);
             out.push('<');
-            out.push_str(html_tag);
+            out.push_str(&html_tag);
             out.push_str(&format!(" data-y=\"{}\"", id));
             if !events.is_empty() {
                 out.push_str(&format!(" data-y-on=\"{}\"", events.join(",")));
@@ -483,7 +488,7 @@ fn render_node_html(node: &RenderedNode, out: &mut String) {
                 out.push('"');
             }
 
-            if VOID_TAGS.contains(&html_tag) {
+            if VOID_TAGS.contains(&html_tag.as_ref()) {
                 out.push_str(" />");
                 return;
             }
@@ -492,7 +497,7 @@ fn render_node_html(node: &RenderedNode, out: &mut String) {
                 render_node_html(child, out);
             }
             out.push_str("</");
-            out.push_str(html_tag);
+            out.push_str(&html_tag);
             out.push('>');
         }
     }

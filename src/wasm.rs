@@ -7,11 +7,32 @@ use crate::signing;
 use crate::vm::Vm;
 use wasm_bindgen::prelude::*;
 
+#[cfg(feature = "compiler")]
+fn parse_extra_ports(ports_json: Option<String>) -> Result<Vec<crate::ir::PortDef>, String> {
+    let Some(raw) = ports_json.filter(|s| !s.trim().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let items = match val {
+        serde_json::Value::Array(arr) => arr,
+        other => vec![other],
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let s = serde_json::to_string(&item).map_err(|e| e.to_string())?;
+        out.push(ports::port_def_from_json(&s)?);
+    }
+    Ok(out)
+}
+
 /// Compile `.yuai` source directly to `.ybc` bundle bytes (enabled with `--features wasm-compiler`).
+/// Optional `ports_json` accepts a `.port.json` object or JSON array of port/pack manifests.
 #[cfg(feature = "compiler")]
 #[wasm_bindgen]
-pub fn compile_source(source: &str) -> Result<Vec<u8>, JsValue> {
-    let bundle = compiler::compile(source).map_err(|e| JsValue::from_str(&e.to_string()))?;
+pub fn compile_source(source: &str, ports_json: Option<String>) -> Result<Vec<u8>, JsValue> {
+    let extra_ports = parse_extra_ports(ports_json).map_err(|e| JsValue::from_str(&e))?;
+    let bundle = compiler::compile_with_ports(source, &extra_ports)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
     bundle
         .to_bytes()
         .map_err(|e| JsValue::from_str(&e.to_string()))
@@ -21,13 +42,27 @@ pub fn compile_source(source: &str) -> Result<Vec<u8>, JsValue> {
 /// (`{ ok, diagnostics: [{ severity, code, line, col, message, prop_name?, missing_on?, supported_on? }] }`).
 #[cfg(feature = "compiler")]
 #[wasm_bindgen]
-pub fn check_source_json(source: &str, targets_json: Option<String>) -> String {
+pub fn check_source_json(
+    source: &str,
+    targets_json: Option<String>,
+    ports_json: Option<String>,
+) -> String {
     let targets: Vec<String> = targets_json
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_else(|| vec!["web".into(), "ios".into(), "tui".into()]);
+    let extra_ports = match parse_extra_ports(ports_json) {
+        Ok(p) => p,
+        Err(msg) => {
+            return serde_json::json!({
+                "ok": false,
+                "diagnostics": [{ "severity": "error", "code": "E0001", "line": 1, "col": 1, "message": msg }]
+            })
+            .to_string();
+        }
+    };
 
-    match compiler::compile(source) {
+    match compiler::compile_with_ports(source, &extra_ports) {
         Err(err) => serde_json::json!({
             "ok": false,
             "diagnostics": [{
@@ -41,7 +76,7 @@ pub fn check_source_json(source: &str, targets_json: Option<String>) -> String {
         .to_string(),
         Ok(_) => {
             let mut diags = Vec::new();
-            if let Ok(port_diags) = ports::check_source(source, &targets) {
+            if let Ok(port_diags) = ports::check_source_with_ports(source, &targets, &extra_ports) {
                 for d in port_diags {
                     let message = match d.code {
                         "E0104" => format!(
