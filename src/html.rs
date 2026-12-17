@@ -263,6 +263,7 @@ fn map_tag(tag: &str) -> (Cow<'_, str>, Option<&'static str>) {
         "Form" => ("form", None),
         "List" => ("ul", None),
         "Item" => ("li", None),
+        "Divider" => ("hr", None),
         "Layer" => ("div", Some("position: fixed; inset: 0; z-index: 1000")),
         "ScrollView" => ("div", Some("overflow: auto")),
         "VirtualList" => ("div", Some("overflow: auto")),

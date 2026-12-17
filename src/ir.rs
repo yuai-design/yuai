@@ -46,6 +46,7 @@ pub const PORTABLE_PRIMITIVES: &[&str] = &[
     "Form",
     "List",
     "Item",
+    "Divider",
     "Layer",
     "Host",
     "ScrollView",
