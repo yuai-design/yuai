@@ -885,3 +885,124 @@ component Main {
     });
     assert!(html::render_nodes_html(&vm.rendered).contains("☀️ mobile 05 24.6"));
 }
+
+#[test]
+fn lazy_derived_streams_cache_eviction_on_unsubscribe_and_manual_query_refresh() {
+    let src = r##"
+source Ticker {
+  stream price() : Int
+}
+
+source Board {
+  query summary() : String
+}
+
+component Main {
+  signal live = false
+  signal feed => Ticker.price()
+  signal summary => Board.summary()
+
+  render {
+    <Column>
+      <Button onClick={live = !live}>"Toggle"</Button>
+      <Button onClick={summary.refresh()}>"Refresh"</Button>
+      {when summary {
+        Pending => <Text>"summary:pending"</Text>
+        Stale(v) => <Text>"summary:stale:#{v}"</Text>
+        Ready(v) => <Text>"summary:ready:#{v}"</Text>
+      }}
+      {if live {
+        {when feed {
+          Pending => <Text>"feed:pending"</Text>
+          Ready(p) => <Text>"feed:ready:#{p}"</Text>
+        }}
+      } else {
+        <Text>"feed:off"</Text>
+      }}
+    </Column>
+  }
+}
+"##;
+
+    let bundle = compile(src).expect("compile lazy stream & refresh test");
+    let (mut vm, init_batch) = Vm::init(bundle, Route::default());
+
+    // 1. `feed` is behind `if live` (false) -> ONLY Board.summary() should subscribe, NOT Ticker.price()!
+    assert_eq!(init_batch.demands.len(), 1, "only summary should subscribe initially: {:?}", init_batch.demands);
+    let summary_id = match &init_batch.demands[0] {
+        DemandOp::Subscribe { demand_id, source, .. } => {
+            assert_eq!(source, "Board");
+            demand_id.clone()
+        }
+        other => panic!("expected Subscribe, got {other:?}"),
+    };
+    assert!(html::render_nodes_html(&vm.rendered).contains("feed:off"));
+
+    // Resolve Board.summary() -> Ready
+    let _ = vm.dispatch(InputEvent::DataResult {
+        demand_id: summary_id.clone(),
+        ok: true,
+        value: Value::String("v1".into()),
+    });
+    assert!(html::render_nodes_html(&vm.rendered).contains("summary:ready:v1"));
+
+    // 2. Manual `summary.refresh()` -> Stale(v1) + DemandOp::Refresh
+    let btns = find_all_tag_ids(&vm.rendered, "Button");
+    let b_ref = vm.dispatch(InputEvent::UserEvent {
+        node_id: btns[1], // Refresh
+        event: "click".into(),
+        payload: Value::Null,
+    });
+    assert!(
+        b_ref.demands.iter().any(|d| matches!(d, DemandOp::Refresh { demand_id, .. } if demand_id == &summary_id)),
+        "expected DemandOp::Refresh, got {:?}",
+        b_ref.demands
+    );
+    assert!(html::render_nodes_html(&vm.rendered).contains("summary:stale:v1"));
+
+    // 3. Turn `live = true` -> Ticker.price() subscribes lazily!
+    let b_on = vm.dispatch(InputEvent::UserEvent {
+        node_id: btns[0], // Toggle
+        event: "click".into(),
+        payload: Value::Null,
+    });
+    let feed_id = b_on
+        .demands
+        .iter()
+        .find_map(|d| match d {
+            DemandOp::Subscribe { demand_id, source, .. } if source == "Ticker" => Some(demand_id.clone()),
+            _ => None,
+        })
+        .expect("expected lazy Subscribe for Ticker.price()");
+    assert!(html::render_nodes_html(&vm.rendered).contains("feed:pending"));
+
+    // Deliver stream value 42
+    let _ = vm.dispatch(InputEvent::StreamDelta {
+        demand_id: feed_id.clone(),
+        op: yuai::protocol::StreamDeliveryOp::Replace,
+        value: Value::Int(42),
+    });
+    assert!(html::render_nodes_html(&vm.rendered).contains("feed:ready:42"));
+
+    // 4. Turn `live = false` -> Ticker.price() emits Unsubscribe AND evicts stream cache!
+    let b_off = vm.dispatch(InputEvent::UserEvent {
+        node_id: btns[0],
+        event: "click".into(),
+        payload: Value::Null,
+    });
+    assert!(
+        b_off.demands.iter().any(|d| matches!(d, DemandOp::Unsubscribe { demand_id } if demand_id == &feed_id)),
+        "expected Unsubscribe for Ticker.price(), got {:?}",
+        b_off.demands
+    );
+
+    // 5. Turn `live = true` again -> starts fresh in Pending (NOT stale 42) and re-subscribes!
+    let b_on2 = vm.dispatch(InputEvent::UserEvent {
+        node_id: btns[0],
+        event: "click".into(),
+        payload: Value::Null,
+    });
+    assert!(b_on2.demands.iter().any(|d| matches!(d, DemandOp::Subscribe { demand_id, .. } if demand_id == &feed_id)));
+    let h_restart = html::render_nodes_html(&vm.rendered);
+    assert!(h_restart.contains("feed:pending"), "restarted stream must be Pending, not stale: {h_restart}");
+}

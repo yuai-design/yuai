@@ -101,6 +101,11 @@ pub struct Vm {
     stream_consumers: BTreeMap<String, Vec<StreamConsumer>>,
     /// Tracks in-flight commands so `CommandResult` triggers `ok`/`err` handlers & `invalidates`.
     pending_commands: BTreeMap<u32, PendingCommand>,
+    /// Manual query refresh requests triggered via `signal.refresh()` in event handlers.
+    pending_refreshes: Vec<DemandOp>,
+    /// Per-render memoization cache for lazily evaluated derived signals (`signal x => ...`).
+    derived_eval_cache: BTreeMap<(String, String), Value>,
+    derived_eval_stack: Vec<(String, String)>,
     /// Signal-driven selective re-render state.
     component_cache: BTreeMap<String, ComponentCache>,
     dirty_signals: BTreeSet<SignalKey>,
@@ -187,6 +192,9 @@ impl Vm {
             host_handlers: BTreeMap::new(),
             stream_consumers: BTreeMap::new(),
             pending_commands: BTreeMap::new(),
+            pending_refreshes: Vec::new(),
+            derived_eval_cache: BTreeMap::new(),
+            derived_eval_stack: Vec::new(),
             component_cache: BTreeMap::new(),
             dirty_signals: BTreeSet::new(),
             dep_stack: Vec::new(),
@@ -219,6 +227,9 @@ impl Vm {
             host_handlers: BTreeMap::new(),
             stream_consumers: BTreeMap::new(),
             pending_commands: BTreeMap::new(),
+            pending_refreshes: Vec::new(),
+            derived_eval_cache: BTreeMap::new(),
+            derived_eval_stack: Vec::new(),
             component_cache: BTreeMap::new(),
             dirty_signals: BTreeSet::new(),
             dep_stack: Vec::new(),
@@ -465,6 +476,7 @@ impl Vm {
             }
         }
 
+        refreshes.append(&mut self.pending_refreshes);
         self.reconcile(commands, refreshes, routes)
     }
 
@@ -829,6 +841,8 @@ impl Vm {
             };
         }
 
+        self.derived_eval_cache.clear();
+        self.derived_eval_stack.clear();
         let mut collectors = RenderCollectors::default();
         #[cfg(feature = "compiler")]
         if let Some(trace) = &mut self.inspection {
@@ -853,11 +867,19 @@ impl Vm {
                 });
             }
         }
-        for id in self.active_demands.keys() {
+        for (id, prev_demand) in &self.active_demands {
             if !collectors.demands.contains_key(id) {
                 demand_ops.push(DemandOp::Unsubscribe {
                     demand_id: id.clone(),
                 });
+                if prev_demand.kind == DemandKind::Stream {
+                    self.source_cache.remove(id);
+                    if let Some(consumers) = self.stream_consumers.remove(id) {
+                        for c in consumers {
+                            self.stream_views.remove(&c.view_key);
+                        }
+                    }
+                }
             }
         }
         demand_ops.append(&mut extra_demands);
@@ -932,36 +954,6 @@ impl Vm {
             }
         }
         self.command_states.retain(|id, _| live.contains(id));
-    }
-
-    fn eval_derived_signals(
-        &mut self,
-        comp: &ComponentDef,
-        instance_path: &str,
-        locals: &mut BTreeMap<String, Value>,
-        parent_events: &BTreeMap<String, Box<BoundHandler>>,
-        collectors: &mut RenderCollectors,
-    ) {
-        let mut dummy_cmds = Vec::new();
-        let mut dummy_routes = Vec::new();
-        for d in &comp.derived {
-            if let Some(chunk) = &d.default {
-                let site = format!("{}/sig:{}", instance_path, d.name);
-                let val = self.eval_chunk_with_collectors(
-                    instance_path,
-                    &comp.name,
-                    None,
-                    chunk,
-                    locals,
-                    parent_events,
-                    &mut dummy_cmds,
-                    &mut dummy_routes,
-                    Some(collectors),
-                    &site,
-                );
-                locals.insert(d.name.clone(), val);
-            }
-        }
     }
 
     fn render_entry(
@@ -1043,9 +1035,8 @@ impl Vm {
         sub_collectors.descendants.insert(instance_path.to_string());
 
         self.dep_stack.push(BTreeSet::new());
-        let mut locals = props.clone();
+        let locals = props.clone();
         self.ensure_instance_state(comp, instance_path, &locals);
-        self.eval_derived_signals(comp, instance_path, &mut locals, &parent_events, &mut sub_collectors);
         let mut rendered = self.render_nodes(
             comp,
             instance_path,
@@ -2137,6 +2128,57 @@ impl Vm {
                             name.clone(),
                         ));
                         v
+                    } else if let Some(d_chunk) = self
+                        .bundle
+                        .get_component(comp_name)
+                        .and_then(|c| c.derived.iter().find(|d| d.name == *name))
+                        .and_then(|d| d.default.clone())
+                    {
+                        let cache_key = (instance_path.to_string(), name.clone());
+                        if collectors.is_some() {
+                            if let Some(cached) = self.derived_eval_cache.get(&cache_key).cloned() {
+                                cached
+                            } else if self.derived_eval_stack.contains(&cache_key) {
+                                Value::Null
+                            } else {
+                                self.derived_eval_stack.push(cache_key.clone());
+                                let site = format!("{}/sig:{}", instance_path, name);
+                                let v = self.eval_chunk_with_collectors(
+                                    instance_path,
+                                    comp_name,
+                                    None,
+                                    &d_chunk,
+                                    &mut_locals,
+                                    parent_events,
+                                    commands,
+                                    routes,
+                                    collectors.as_deref_mut(),
+                                    &site,
+                                );
+                                self.derived_eval_stack.pop();
+                                self.derived_eval_cache.insert(cache_key, v.clone());
+                                v
+                            }
+                        } else if self.derived_eval_stack.contains(&cache_key) {
+                            Value::Null
+                        } else {
+                            self.derived_eval_stack.push(cache_key);
+                            let site = format!("{}/sig:{}", instance_path, name);
+                            let v = self.eval_chunk_with_collectors(
+                                instance_path,
+                                comp_name,
+                                None,
+                                &d_chunk,
+                                &mut_locals,
+                                parent_events,
+                                commands,
+                                routes,
+                                None,
+                                &site,
+                            );
+                            self.derived_eval_stack.pop();
+                            v
+                        }
                     } else if self
                         .bundle
                         .enums
@@ -2521,6 +2563,28 @@ impl Vm {
                     let start = stack.len().saturating_sub(*arg_count);
                     let args: Vec<Value> = stack.drain(start..).collect();
                     let recv = stack.pop().unwrap_or(Value::Null);
+                    if name == "refresh" && *arg_count == 0 {
+                        if let Value::Signal(SignalRef::Demand { demand_id, .. }) = &recv {
+                            if let Some(active) = self.active_demands.get(demand_id).cloned() {
+                                if let Some(QueryState::Ready(old_val)) =
+                                    self.source_cache.get(demand_id).cloned()
+                                {
+                                    self.source_cache
+                                        .insert(demand_id.clone(), QueryState::Stale(old_val));
+                                    self.mark_dirty(SignalKey::Demand(demand_id.clone()));
+                                }
+                                self.pending_refreshes.push(DemandOp::Refresh {
+                                    demand_id: demand_id.clone(),
+                                    source: active.source,
+                                    query: active.query,
+                                    args: active.args,
+                                });
+                            }
+                            stack.push(Value::Null);
+                            ip += 1;
+                            continue;
+                        }
+                    }
                     stack.push(eval_builtin_method(&recv, name, &args));
                 }
                 Op::ListTransform { kind, param, body } => {
