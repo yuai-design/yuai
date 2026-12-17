@@ -422,7 +422,11 @@ fn render_node_html(node: &RenderedNode, out: &mut String) {
                 inline_styles.push(ds.to_string());
             }
             for (k, v) in style_props {
-                inline_styles.push(format!("--y-{}: {}", css_var_slug(k), v));
+                inline_styles.push(format!(
+                    "--y-{}: {}",
+                    css_var_slug(k),
+                    sanitize_css_var_value(v)
+                ));
             }
             if let Some(s) = attrs.get("style") {
                 inline_styles.push(s.clone());
@@ -481,10 +485,15 @@ fn render_node_html(node: &RenderedNode, out: &mut String) {
                     }
                     continue;
                 }
+                let safe_v = if matches!(html_attr, "href" | "src" | "action" | "formaction") {
+                    sanitize_url(v)
+                } else {
+                    v.as_str()
+                };
                 out.push(' ');
                 out.push_str(html_attr);
                 out.push_str("=\"");
-                out.push_str(&escape_attr(v));
+                out.push_str(&escape_attr(safe_v));
                 out.push('"');
             }
 
@@ -517,4 +526,29 @@ fn escape_html(s: &str) -> String {
 
 fn escape_attr(s: &str) -> String {
     escape_html(s).replace('"', "&quot;")
+}
+
+/// Reject dangerous URL schemes (`javascript:`, `vbscript:`, `data:text/html`) in `href`/`src`/`action`.
+pub fn sanitize_url(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let normalized: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if normalized.starts_with("javascript:")
+        || normalized.starts_with("vbscript:")
+        || normalized.starts_with("data:text/html")
+    {
+        return "";
+    }
+    trimmed
+}
+
+/// Strip CSS declaration breakout characters (`;`, `{`, `}`, newlines, comments) from dynamic `--y-*` values.
+pub fn sanitize_css_var_value(raw: &str) -> String {
+    raw.replace("/*", "")
+        .chars()
+        .filter(|c| !matches!(c, ';' | '{' | '}' | '\r' | '\n'))
+        .collect()
 }

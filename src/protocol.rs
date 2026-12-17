@@ -132,6 +132,12 @@ pub enum InputEvent {
         ok: bool,
         value: Value,
     },
+    DataResultSeq {
+        demand_id: String,
+        ok: bool,
+        value: Value,
+        seq: u64,
+    },
     StreamDelta {
         demand_id: String,
         #[serde(default)]
@@ -176,6 +182,8 @@ pub enum JsonInputEvent {
         value: serde_json::Value,
         #[serde(default)]
         op: Option<StreamDeliveryOp>,
+        #[serde(default)]
+        seq: Option<u64>,
     },
     StreamDelta {
         demand_id: String,
@@ -220,12 +228,20 @@ impl From<JsonInputEvent> for InputEvent {
                 ok,
                 value,
                 op,
+                seq,
             } => {
                 if ok && matches!(op, Some(StreamDeliveryOp::Append | StreamDeliveryOp::Patch | StreamDeliveryOp::Delta)) {
                     InputEvent::StreamDelta {
                         demand_id,
                         op: op.unwrap(),
                         value: Value::from_json(&value),
+                    }
+                } else if let Some(s) = seq {
+                    InputEvent::DataResultSeq {
+                        demand_id,
+                        ok,
+                        value: Value::from_json(&value),
+                        seq: s,
                     }
                 } else {
                     InputEvent::DataResult {
@@ -363,6 +379,8 @@ pub enum DemandOp {
         source: String,
         query: String,
         args: BTreeMap<String, Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
     },
     Unsubscribe {
         demand_id: String,
@@ -397,18 +415,23 @@ impl DemandOp {
                 source,
                 query,
                 args,
+                seq,
             } => {
                 let mut json_args = serde_json::Map::new();
                 for (k, v) in args {
                     json_args.insert(k.clone(), v.to_json());
                 }
-                serde_json::json!({
+                let mut obj = serde_json::json!({
                     "op": "refresh",
                     "demand_id": demand_id,
                     "source": source,
                     "query": query,
                     "args": json_args,
-                })
+                });
+                if let Some(s) = seq {
+                    obj["seq"] = serde_json::json!(s);
+                }
+                obj
             }
             DemandOp::Unsubscribe { demand_id } => serde_json::json!({
                 "op": "unsubscribe",

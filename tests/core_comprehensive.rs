@@ -1006,3 +1006,131 @@ component Main {
     let h_restart = html::render_nodes_html(&vm.rendered);
     assert!(h_restart.contains("feed:pending"), "restarted stream must be Pending, not stale: {h_restart}");
 }
+
+#[test]
+fn hardening_pruning_recursion_budget_sanitization_and_out_of_order_refresh() {
+    // 1. URL & CSS custom property sanitization
+    let xss_src = r##"
+component Main {
+  signal badUrl = "javascript:alert(1)"
+  signal goodUrl = "https://yuai-design.github.io"
+  signal badCss = "red; background: url(evil)"
+
+  style box {
+    color: #{badCss};
+  }
+
+  render {
+    <Column::box>
+      <Link href={badUrl}>"Bad"</Link>
+      <Link href={goodUrl}>"Good"</Link>
+    </Column>
+  }
+}
+"##;
+    let b_xss = compile(xss_src).expect("compile xss test");
+    let (vm_xss, _) = Vm::init(b_xss, Route::default());
+    let html_xss = html::render_nodes_html(&vm_xss.rendered);
+    assert!(!html_xss.contains("javascript:"), "javascript: URL must be stripped: {html_xss}");
+    assert!(html_xss.contains("href=\"https://yuai-design.github.io\""), "https URL must survive: {html_xss}");
+    assert!(!html_xss.contains("red; background"), "CSS semicolon breakout must be stripped: {html_xss}");
+
+    // 2. Infinite recursion is bounded by max_call_depth (no stack overflow)
+    let rec_src = r##"
+component Main {
+  fun spin(n: Int) : Int {
+    spin(n + 1)
+  }
+  render {
+    <Text>"res:#{spin(0)}"</Text>
+  }
+}
+"##;
+    let b_rec = compile(rec_src).expect("compile recursion test");
+    let (vm_rec, _) = Vm::init(b_rec, Route::default());
+    assert!(html::render_nodes_html(&vm_rec.rendered).contains("res:"));
+
+    // 3. Unmounted child instance_state is pruned + out-of-order refresh seq is ignored
+    let prune_src = r##"
+source Data {
+  query val() : String
+}
+
+component Child {
+  signal local = 99
+  render { <Text>"child:#{local}"</Text> }
+}
+
+component Main {
+  signal show = true
+  signal data => Data.val()
+  render {
+    <Column>
+      <Button onClick={show = !show}>"Toggle"</Button>
+      <Button onClick={data.refresh()}>"Refresh"</Button>
+      {if show { <Child /> }}
+      {when data {
+        Ready(v) => <Text>"data:#{v}"</Text>
+        Stale(v) => <Text>"stale:#{v}"</Text>
+        Pending => <Text>"pending"</Text>
+      }}
+    </Column>
+  }
+}
+"##;
+    let b_prune = compile(prune_src).expect("compile prune test");
+    let (mut vm, init) = Vm::init(b_prune, Route::default());
+    assert_eq!(vm.instance_state.len(), 2); // root + Child
+    let demand_id = match &init.demands[0] {
+        DemandOp::Subscribe { demand_id, .. } => demand_id.clone(),
+        other => panic!("expected Subscribe, got {other:?}"),
+    };
+
+    // Unmount Child -> instance_state pruned back to 1
+    let btns = find_all_tag_ids(&vm.rendered, "Button");
+    let _ = vm.dispatch(InputEvent::UserEvent {
+        node_id: btns[0],
+        event: "click".into(),
+        payload: Value::Null,
+    });
+    assert_eq!(vm.instance_state.len(), 1, "unmounted Child state must be pruned");
+
+    // Two overlapping refreshes: seq=1 and seq=2; deliver seq=2 first, then stale seq=1
+    let r1 = vm.dispatch(InputEvent::UserEvent {
+        node_id: btns[1],
+        event: "click".into(),
+        payload: Value::Null,
+    });
+    let seq1 = match &r1.demands[0] {
+        DemandOp::Refresh { seq: Some(s), .. } => *s,
+        other => panic!("expected Refresh with seq, got {other:?}"),
+    };
+    let r2 = vm.dispatch(InputEvent::UserEvent {
+        node_id: btns[1],
+        event: "click".into(),
+        payload: Value::Null,
+    });
+    let seq2 = match &r2.demands[0] {
+        DemandOp::Refresh { seq: Some(s), .. } => *s,
+        other => panic!("expected Refresh with seq, got {other:?}"),
+    };
+    assert!(seq2 > seq1);
+
+    // Deliver newer seq2 -> Ready("new")
+    let _ = vm.dispatch(InputEvent::DataResultSeq {
+        demand_id: demand_id.clone(),
+        ok: true,
+        value: Value::String("new".into()),
+        seq: seq2,
+    });
+    assert!(html::render_nodes_html(&vm.rendered).contains("data:new"));
+
+    // Late arrival of older seq1 -> MUST be ignored!
+    let _ = vm.dispatch(InputEvent::DataResultSeq {
+        demand_id,
+        ok: true,
+        value: Value::String("old".into()),
+        seq: seq1,
+    });
+    assert!(html::render_nodes_html(&vm.rendered).contains("data:new"));
+}

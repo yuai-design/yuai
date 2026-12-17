@@ -106,6 +106,13 @@ pub struct Vm {
     /// Per-render memoization cache for lazily evaluated derived signals (`signal x => ...`).
     derived_eval_cache: BTreeMap<(String, String), Value>,
     derived_eval_stack: Vec<(String, String)>,
+    /// Monotonic refresh epochs per `demand_id` to drop stale out-of-order `DataResult`s.
+    demand_epochs: BTreeMap<String, u64>,
+    /// Execution safety budgets (configurable for sandboxing untrusted bundles).
+    pub max_steps: usize,
+    pub max_call_depth: usize,
+    steps_used: usize,
+    call_depth: usize,
     /// Signal-driven selective re-render state.
     component_cache: BTreeMap<String, ComponentCache>,
     dirty_signals: BTreeSet<SignalKey>,
@@ -195,6 +202,11 @@ impl Vm {
             pending_refreshes: Vec::new(),
             derived_eval_cache: BTreeMap::new(),
             derived_eval_stack: Vec::new(),
+            demand_epochs: BTreeMap::new(),
+            max_steps: 500_000,
+            max_call_depth: 32,
+            steps_used: 0,
+            call_depth: 0,
             component_cache: BTreeMap::new(),
             dirty_signals: BTreeSet::new(),
             dep_stack: Vec::new(),
@@ -230,6 +242,11 @@ impl Vm {
             pending_refreshes: Vec::new(),
             derived_eval_cache: BTreeMap::new(),
             derived_eval_stack: Vec::new(),
+            demand_epochs: BTreeMap::new(),
+            max_steps: 500_000,
+            max_call_depth: 32,
+            steps_used: 0,
+            call_depth: 0,
             component_cache: BTreeMap::new(),
             dirty_signals: BTreeSet::new(),
             dep_stack: Vec::new(),
@@ -320,25 +337,17 @@ impl Vm {
                 ok,
                 value,
             } => {
-                let qstate = if ok {
-                    QueryState::Ready(value.clone())
-                } else {
-                    QueryState::Failed(value.clone())
-                };
-                if self.source_cache.get(&demand_id) != Some(&qstate) {
-                    self.source_cache.insert(demand_id.clone(), qstate);
-                    self.mark_dirty(SignalKey::Demand(demand_id.clone()));
-                }
-                if ok {
-                    self.apply_stream_update(&demand_id, StreamDeliveryOp::Replace, &value);
-                } else if let Some(consumers) = self.stream_consumers.get(&demand_id).cloned() {
-                    let failed = QueryState::Failed(value);
-                    for c in consumers {
-                        if self.stream_views.get(&c.view_key) != Some(&failed) {
-                            self.stream_views.insert(c.view_key.clone(), failed.clone());
-                            self.mark_dirty(SignalKey::StreamView(c.view_key));
-                        }
-                    }
+                self.apply_data_result(demand_id, ok, value);
+            }
+            InputEvent::DataResultSeq {
+                demand_id,
+                ok,
+                value,
+                seq,
+            } => {
+                let current_epoch = self.demand_epochs.get(&demand_id).copied().unwrap_or(0);
+                if seq >= current_epoch {
+                    self.apply_data_result(demand_id, ok, value);
                 }
             }
             InputEvent::StreamDelta {
@@ -431,11 +440,17 @@ impl Vm {
                                         }
                                     }
                                 }
+                                let next_seq = {
+                                    let e = self.demand_epochs.entry(demand_id.clone()).or_insert(0);
+                                    *e += 1;
+                                    *e
+                                };
                                 refreshes.push(DemandOp::Refresh {
                                     demand_id,
                                     source: active.source,
                                     query: active.query,
                                     args: active.args,
+                                    seq: Some(next_seq),
                                 });
                             }
                         }
@@ -841,6 +856,7 @@ impl Vm {
             };
         }
 
+        self.steps_used = 0;
         self.derived_eval_cache.clear();
         self.derived_eval_stack.clear();
         let mut collectors = RenderCollectors::default();
@@ -884,6 +900,15 @@ impl Vm {
         }
         demand_ops.append(&mut extra_demands);
         self.active_demands = collectors.demands;
+
+        // Memory hygiene: prune unmounted component instances & cap inactive query cache entries.
+        let live_instances = &collectors.descendants;
+        self.instance_state.retain(|k, _| live_instances.contains(k));
+        self.component_cache.retain(|k, _| live_instances.contains(k));
+        if self.source_cache.len() > 256 {
+            let active = &self.active_demands;
+            self.source_cache.retain(|k, _| active.contains_key(k));
+        }
 
         let mut listener_ops = Vec::new();
         for (id, listener) in &collectors.listeners {
@@ -2105,11 +2130,20 @@ impl Vm {
         mut collectors: Option<&mut RenderCollectors>,
         eval_site: &str,
     ) -> Value {
+        if self.call_depth >= self.max_call_depth {
+            return Value::Null;
+        }
+        self.call_depth += 1;
         let mut stack: Vec<Value> = Vec::new();
         let mut mut_locals = locals.clone();
         let mut ip = 0usize;
 
         while ip < chunk.ops.len() {
+            self.steps_used += 1;
+            if self.steps_used > self.max_steps {
+                self.call_depth -= 1;
+                return Value::Null;
+            }
             match &chunk.ops[ip] {
                 Op::PushConst(v) => stack.push(v.clone()),
                 Op::LoadVar(name) => {
@@ -2573,11 +2607,17 @@ impl Vm {
                                         .insert(demand_id.clone(), QueryState::Stale(old_val));
                                     self.mark_dirty(SignalKey::Demand(demand_id.clone()));
                                 }
+                                let next_seq = {
+                                    let e = self.demand_epochs.entry(demand_id.clone()).or_insert(0);
+                                    *e += 1;
+                                    *e
+                                };
                                 self.pending_refreshes.push(DemandOp::Refresh {
                                     demand_id: demand_id.clone(),
                                     source: active.source,
                                     query: active.query,
                                     args: active.args,
+                                    seq: Some(next_seq),
                                 });
                             }
                             stack.push(Value::Null);
@@ -2933,7 +2973,31 @@ impl Vm {
             ip += 1;
         }
 
+        self.call_depth -= 1;
         stack.pop().unwrap_or(Value::Null)
+    }
+
+    fn apply_data_result(&mut self, demand_id: String, ok: bool, value: Value) {
+        let qstate = if ok {
+            QueryState::Ready(value.clone())
+        } else {
+            QueryState::Failed(value.clone())
+        };
+        if self.source_cache.get(&demand_id) != Some(&qstate) {
+            self.source_cache.insert(demand_id.clone(), qstate);
+            self.mark_dirty(SignalKey::Demand(demand_id.clone()));
+        }
+        if ok {
+            self.apply_stream_update(&demand_id, StreamDeliveryOp::Replace, &value);
+        } else if let Some(consumers) = self.stream_consumers.get(&demand_id).cloned() {
+            let failed = QueryState::Failed(value);
+            for c in consumers {
+                if self.stream_views.get(&c.view_key) != Some(&failed) {
+                    self.stream_views.insert(c.view_key.clone(), failed.clone());
+                    self.mark_dirty(SignalKey::StreamView(c.view_key));
+                }
+            }
+        }
     }
 
     fn read_store_signal(
