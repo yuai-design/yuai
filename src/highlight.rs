@@ -114,21 +114,85 @@ fn tokenize_yuai(src: &str) -> Vec<HighlightToken> {
             continue;
         }
 
-        // String literal
+        // String literal with recursive `#{...}` interpolation support (including nested quotes & braces)
         if bytes[i] == b'"' {
-            let start = i;
+            let mut seg_start = i;
             i += 1;
+            let mut closed = false;
             while i < bytes.len() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    let esc_ch = src[i + 1..].chars().next().unwrap();
+                    i += 1 + esc_ch.len_utf8();
+                } else if bytes[i] == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    if i > seg_start {
+                        push_tok(&mut out, "str", &src[seg_start..i]);
+                    }
+                    push_tok(&mut out, "kw", "#{");
                     i += 2;
+                    let expr_start = i;
+                    let mut depth = 1usize;
+                    let mut in_str = false;
+                    while i < bytes.len() && depth > 0 {
+                        if in_str {
+                            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                                if bytes[i + 1] == b'"' {
+                                    // Legacy `\"...\"` inside `#{...}`
+                                    in_str = false;
+                                }
+                                i += 2;
+                            } else if bytes[i] == b'"' {
+                                in_str = false;
+                                i += 1;
+                            } else {
+                                let ch = src[i..].chars().next().unwrap();
+                                i += ch.len_utf8();
+                            }
+                        } else if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                            in_str = true;
+                            i += 2;
+                        } else if bytes[i] == b'"' {
+                            in_str = true;
+                            i += 1;
+                        } else if bytes[i] == b'{' {
+                            depth += 1;
+                            i += 1;
+                        } else if bytes[i] == b'}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            i += 1;
+                        } else {
+                            let ch = src[i..].chars().next().unwrap();
+                            i += ch.len_utf8();
+                        }
+                    }
+                    let expr_end = i;
+                    if expr_end > expr_start {
+                        for tok in tokenize_yuai(&src[expr_start..expr_end]) {
+                            push_tok(&mut out, &tok.kind, &tok.text);
+                        }
+                    }
+                    if i < bytes.len() && bytes[i] == b'}' {
+                        push_tok(&mut out, "kw", "}");
+                        i += 1;
+                    }
+                    seg_start = i;
                 } else if bytes[i] == b'"' {
                     i += 1;
+                    if i > seg_start {
+                        push_tok(&mut out, "str", &src[seg_start..i]);
+                    }
+                    closed = true;
                     break;
                 } else {
-                    i += 1;
+                    let ch = src[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
                 }
             }
-            push_tok(&mut out, "str", &src[start..i]);
+            if !closed && i > seg_start {
+                push_tok(&mut out, "str", &src[seg_start..i]);
+            }
             continue;
         }
 
@@ -208,4 +272,23 @@ fn tokenize_yuai(src: &str) -> Vec<HighlightToken> {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlights_string_interpolation_with_nested_quotes_and_expressions() {
+        let src = r##""Aloha — #{compact ? "Compact" : "Wide"} (#{Target.port}, #{count + 1})""##;
+        let toks = tokenize(src, "yuai");
+        let joined: String = toks.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(joined, src, "tokenizer must preserve exact source text");
+        assert!(toks.iter().any(|t| t.kind == "kw" && t.text == "#{"));
+        assert!(toks.iter().any(|t| t.kind == "kw" && t.text == "}"));
+        assert!(toks.iter().any(|t| t.kind == "str" && t.text == "\"Compact\""));
+        assert!(toks.iter().any(|t| t.kind == "str" && t.text == "\"Wide\""));
+        assert!(toks.iter().any(|t| t.kind == "ty" && t.text == "Target"));
+        assert!(toks.iter().any(|t| t.kind == "num" && t.text == "1"));
+    }
 }
