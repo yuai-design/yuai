@@ -3248,6 +3248,19 @@ impl<'a> Parser<'a> {
             if self.consume_str("}") {
                 break;
             }
+            // Support direct pseudo-state shorthand `:hover { ... }`, `:focus { ... }`,
+            // `:focus-visible { ... }`, `:active { ... }`, `:disabled { ... }` inside style blocks.
+            if self.peek_str(":") && !self.peek_str("::") {
+                self.advance();
+                let st_name = self.parse_ident()?;
+                self.expect_str("{")?;
+                let rule_props = self.parse_style_props_until_brace()?;
+                state_rules.push(StateStyleRule {
+                    state: st_name,
+                    props: rule_props,
+                });
+                continue;
+            }
             // Support `when target { ... }` AND `when state { hover => { ... } }` inside style blocks!
             let save = (self.pos, self.line, self.col);
             if let Ok(kw) = self.parse_ident() {
@@ -3396,6 +3409,31 @@ impl<'a> Parser<'a> {
             if self.is_eof() || self.peek_str(stop) {
                 break;
             }
+            // Support direct `let x = expr;` bindings inside render / for / if / when blocks
+            // without requiring an extra `{ ... }` wrapper.
+            let save = (self.pos, self.line, self.col);
+            if let Ok(kw) = self.parse_ident() {
+                if kw == "let" {
+                    if let Ok(var_name) = self.parse_ident() {
+                        self.skip_ws();
+                        if self.peek_str("=") && !self.peek_str("==") && !self.peek_str("=>") {
+                            self.advance();
+                            let value = self.parse_expr_chunk()?;
+                            let _ = self.consume_str(";");
+                            let rest = self.parse_ui_nodes_until(stop)?;
+                            nodes.push(UiNode::Let {
+                                name: var_name,
+                                value,
+                                body: rest,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+            self.pos = save.0;
+            self.line = save.1;
+            self.col = save.2;
             nodes.push(self.parse_ui_node()?);
         }
         Ok(nodes)
@@ -4122,8 +4160,81 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Compiles `when expr { pat => expr_or_block ... }` inside pure `fun`s or event handlers.
+    /// Compiles `when expr { pat => expr_or_block ... }` and `when target { pred => expr ... }`
+    /// in expression position, pure `fun`s, or event handlers.
     fn compile_when_expr(&mut self, chunk: &mut Chunk) -> Result<(), CompileError> {
+        let save_target = (self.pos, self.line, self.col);
+        if let Ok(kw) = self.parse_ident() {
+            if kw == "target" && self.peek_ws_char() == Some('{') {
+                self.expect_str("{")?;
+                let mut end_jumps = Vec::new();
+                loop {
+                    self.skip_ws();
+                    if self.consume_str("}") {
+                        break;
+                    }
+                    let save_wild = (self.pos, self.line, self.col);
+                    let is_wild = self
+                        .parse_ident()
+                        .map(|id| id == "_")
+                        .unwrap_or(false)
+                        && self.peek_ws_char() == Some('=');
+                    if !is_wild {
+                        self.pos = save_wild.0;
+                        self.line = save_wild.1;
+                        self.col = save_wild.2;
+                    }
+                    let cond = if is_wild {
+                        None
+                    } else {
+                        Some(self.parse_expr_chunk()?)
+                    };
+                    self.expect_str("=>")?;
+                    let body = if self.consume_str("{") {
+                        let c = self.parse_block_chunk()?;
+                        self.expect_str("}")?;
+                        c
+                    } else {
+                        self.parse_single_statement()?
+                    };
+                    let _ = self.consume_str(",");
+                    let _ = self.consume_str(";");
+
+                    if let Some(cond_chunk) = cond {
+                        Self::append_chunk(chunk, cond_chunk);
+                        let jmp_next = chunk.ops.len();
+                        chunk.ops.push(Op::JumpIfFalse(0));
+                        if body.ops.is_empty() {
+                            chunk.ops.push(Op::PushConst(Value::Null));
+                        } else {
+                            Self::append_chunk(chunk, body);
+                        }
+                        end_jumps.push(chunk.ops.len());
+                        chunk.ops.push(Op::Jump(0));
+                        let next_ip = chunk.ops.len();
+                        chunk.ops[jmp_next] = Op::JumpIfFalse(next_ip);
+                    } else {
+                        if body.ops.is_empty() {
+                            chunk.ops.push(Op::PushConst(Value::Null));
+                        } else {
+                            Self::append_chunk(chunk, body);
+                        }
+                        end_jumps.push(chunk.ops.len());
+                        chunk.ops.push(Op::Jump(0));
+                    }
+                }
+                chunk.ops.push(Op::PushConst(Value::Null));
+                let end = chunk.ops.len();
+                for j in end_jumps {
+                    chunk.ops[j] = Op::Jump(end);
+                }
+                return Ok(());
+            }
+        }
+        self.pos = save_target.0;
+        self.line = save_target.1;
+        self.col = save_target.2;
+
         let subj = self.parse_expr_chunk()?;
         let tmp_name = format!("__when_{}", self.pos);
         Self::append_chunk(chunk, subj);
@@ -4623,14 +4734,28 @@ impl<'a> Parser<'a> {
             } else if self.consume_str(">=") {
                 self.compile_add(chunk)?;
                 chunk.ops.push(Op::Gte);
-            } else if self.consume_str("<") {
-                self.compile_add(chunk)?;
-                chunk.ops.push(Op::Lt);
-            } else if self.consume_str(">") {
-                self.compile_add(chunk)?;
-                chunk.ops.push(Op::Gt);
             } else {
-                break;
+                let save = (self.pos, self.line, self.col);
+                self.skip_ws();
+                let is_ui_tag = self.peek_str("<")
+                    && self
+                        .src
+                        .as_bytes()
+                        .get(self.pos + 1)
+                        .map(|b| b.is_ascii_uppercase() || *b == b'/')
+                        .unwrap_or(false);
+                self.pos = save.0;
+                self.line = save.1;
+                self.col = save.2;
+                if !is_ui_tag && self.consume_str("<") {
+                    self.compile_add(chunk)?;
+                    chunk.ops.push(Op::Lt);
+                } else if self.consume_str(">") {
+                    self.compile_add(chunk)?;
+                    chunk.ops.push(Op::Gt);
+                } else {
+                    break;
+                }
             }
         }
         Ok(())
@@ -5070,6 +5195,29 @@ impl<'a> Parser<'a> {
             "null" => chunk.ops.push(Op::PushConst(Value::Null)),
             "if" => self.compile_if_expr(chunk)?,
             "when" => self.compile_when_expr(chunk)?,
+            "emit" => {
+                let ev_name = self.parse_ident()?;
+                let mut arg_count = 0usize;
+                if self.consume_str("(") {
+                    loop {
+                        self.skip_ws();
+                        if self.consume_str(")") {
+                            break;
+                        }
+                        self.compile_ternary(chunk)?;
+                        arg_count += 1;
+                        if !self.consume_str(",") {
+                            self.expect_str(")")?;
+                            break;
+                        }
+                    }
+                }
+                chunk.ops.push(Op::EmitEvent {
+                    event: ev_name.to_lowercase(),
+                    arg_count,
+                });
+                chunk.ops.push(Op::PushConst(Value::Null));
+            }
             _ => {
                 if self.peek_ws_char() == Some('(') {
                     let is_upper = ident
@@ -5422,9 +5570,13 @@ impl<'a> Parser<'a> {
                 line: self.line,
                 col: self.col,
             })?;
-            let expr_src = &after[..end];
+            let raw_expr = &after[..end];
+            let (expr_src, fmt_spec) = split_interp_format(raw_expr);
             let mut sub = Parser::new(expr_src);
             let mut sub_chunk = sub.parse_expr_chunk()?;
+            if let Some(spec) = fmt_spec {
+                apply_interp_format(&mut sub_chunk, spec);
+            }
             let offset = chunk.ops.len();
             for op in &mut sub_chunk.ops {
                 match op {
@@ -5448,5 +5600,113 @@ impl<'a> Parser<'a> {
             chunk.ops.push(Op::PushConst(Value::String(String::new())));
         }
         Ok(chunk)
+    }
+}
+
+/// Splits an optional trailing `:spec` format specifier from an interpolation expression
+/// (e.g. `secs:02`, `temp:.1`, `label:>10`, `label:<10`) without interfering with ternary
+/// `cond ? a : b` or map literals `{ k: v }`.
+fn split_interp_format(src: &str) -> (&str, Option<&str>) {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut ternary = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut candidate_colon = None;
+
+    for (idx, ch) in src.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            '?' if paren == 0 && bracket == 0 && brace == 0 => ternary += 1,
+            ':' if paren == 0 && bracket == 0 && brace == 0 => {
+                if ternary > 0 {
+                    ternary -= 1;
+                } else {
+                    candidate_colon = Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(idx) = candidate_colon {
+        let spec = src[idx + 1..].trim();
+        if is_valid_format_spec(spec) {
+            return (src[..idx].trim_end(), Some(spec));
+        }
+    }
+    (src, None)
+}
+
+fn is_valid_format_spec(spec: &str) -> bool {
+    if spec.is_empty() {
+        return false;
+    }
+    if let Some(rest) = spec.strip_prefix('.') {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    if let Some(rest) = spec.strip_prefix('0') {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    if let Some(pos) = spec.find(['>', '<']) {
+        let fill = &spec[..pos];
+        let width = &spec[pos + 1..];
+        return fill.chars().count() <= 1
+            && !width.is_empty()
+            && width.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+fn apply_interp_format(chunk: &mut Chunk, spec: &str) {
+    if let Some(rest) = spec.strip_prefix('.') {
+        if let Ok(digits) = rest.parse::<i64>() {
+            chunk.ops.push(Op::PushConst(Value::Int(digits)));
+            chunk.ops.push(Op::CallMethod {
+                name: "toFixed".into(),
+                arg_count: 1,
+            });
+        }
+    } else if let Some(rest) = spec.strip_prefix('0') {
+        if let Ok(width) = rest.parse::<i64>() {
+            chunk.ops.push(Op::PushConst(Value::Int(width)));
+            chunk.ops.push(Op::PushConst(Value::String("0".into())));
+            chunk.ops.push(Op::CallMethod {
+                name: "padStart".into(),
+                arg_count: 2,
+            });
+        }
+    } else if let Some(pos) = spec.find(['>', '<']) {
+        let align = spec.as_bytes()[pos] as char;
+        let fill = if pos == 0 {
+            " ".to_string()
+        } else {
+            spec[..pos].to_string()
+        };
+        if let Ok(width) = spec[pos + 1..].parse::<i64>() {
+            chunk.ops.push(Op::PushConst(Value::Int(width)));
+            chunk.ops.push(Op::PushConst(Value::String(fill)));
+            chunk.ops.push(Op::CallMethod {
+                name: if align == '>' { "padStart" } else { "padEnd" }.into(),
+                arg_count: 2,
+            });
+        }
     }
 }

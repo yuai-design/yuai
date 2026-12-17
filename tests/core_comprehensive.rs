@@ -791,3 +791,97 @@ component NoteEditor {
     assert!(h2.contains("body:Updated text"), "hot reload must preserve state: {h2}");
     assert!(h2.contains("<textarea"), "Textarea must map to <textarea>: {h2}");
 }
+
+#[test]
+fn ergonomics_when_expr_render_let_conditional_emit_format_and_pseudo_styles() {
+    let src = r##"
+type Mood = Sunny | Breezy | Cozy
+
+component Chip {
+  property active: Bool
+  event pick()
+
+  style pill(on: Bool) {
+    background: #{on ? "#176459" : "transparent"};
+    :hover {
+      background: #{on ? "#125249" : "#fee6c5"};
+    }
+    :disabled {
+      opacity: 0.5;
+    }
+  }
+
+  render {
+    <Button::pill(active)
+      data-flag={active ? "yes" : null}
+      onClick={active ? emit pick() : null}>
+      "Tap"
+    </Button>
+  }
+}
+
+component Main {
+  signal mood: Mood = Sunny
+  signal secs = 5
+  signal temp = 24.56
+  signal picked = 0
+
+  render {
+    let emoji = when mood {
+      Sunny => "☀️"
+      Breezy => "🌊"
+      Cozy => "🌺"
+    }
+    let platform = when target {
+      Target.port == "ios" => "mobile"
+      _ => "desktop"
+    }
+    let padded = secs.padStart(2, "0")
+    let trailed = "hi".padEnd(4, "!")
+    <Column>
+      <Text>"#{emoji} #{platform} #{secs:02} #{temp:.1} #{"ok":>4} #{padded} #{trailed} #{picked > 0 ? "yes" : "no"}"</Text>
+      <Chip active={false} onPick={picked = picked + 1} />
+      <Chip active={true} onPick={picked = picked + 1} />
+    </Column>
+  }
+}
+"##;
+
+    let bundle = compile(src).expect("compile ergonomics test");
+    let css = html::compile_css(&bundle);
+    assert!(css.contains(".y-Chip-pill:hover"), "missing :hover rule:\n{css}");
+    assert!(css.contains("--y-pill--hover--background"), "hover dynamic var must be state-scoped:\n{css}");
+    assert!(css.contains(".y-Chip-pill:disabled"), "missing :disabled rule:\n{css}");
+
+    let (mut vm, _) = Vm::init(bundle, Route::default());
+    let h0 = html::render_nodes_html(&vm.rendered);
+    assert!(h0.contains("☀️ desktop 05 24.6   ok 05 hi!! no"), "unexpected render output: {h0}");
+    assert!(h0.contains("--y-pill--hover--background: #125249"), "missing evaluated hover var: {h0}");
+    assert!(h0.contains("data-flag=\"yes\""), "active chip should have data-flag: {h0}");
+    // First chip has active=false -> data-flag must be omitted (not "null")
+    assert!(!h0.contains("data-flag=\"null\""), "null attr must be omitted: {h0}");
+
+    // Clicking inactive chip (onClick={active ? emit pick() : null}) must NOT increment picked
+    let btns = find_all_tag_ids(&vm.rendered, "Button");
+    assert_eq!(btns.len(), 2);
+    let _ = vm.dispatch(InputEvent::UserEvent {
+        node_id: btns[0],
+        event: "click".into(),
+        payload: Value::Null,
+    });
+    assert!(html::render_nodes_html(&vm.rendered).contains("hi!! no"));
+
+    // Clicking active chip MUST emit pick() and increment picked
+    let _ = vm.dispatch(InputEvent::UserEvent {
+        node_id: btns[1],
+        event: "click".into(),
+        payload: Value::Null,
+    });
+    assert!(html::render_nodes_html(&vm.rendered).contains("hi!! yes"));
+
+    // Switching target to iOS updates `when target` expression
+    let _ = vm.dispatch(InputEvent::TargetChanged {
+        target: Target::ios(),
+    });
+    assert!(html::render_nodes_html(&vm.rendered).contains("☀️ mobile 05 24.6"));
+}

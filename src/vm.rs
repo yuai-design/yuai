@@ -1237,6 +1237,31 @@ impl Vm {
                         }
                     }
                 }
+                for srule in &sdef.state_rules {
+                    let state_slug = format!("{}--{}", style_slug, css_var_slug(&srule.state));
+                    for prop in &srule.props {
+                        if let StyleValue::Dynamic(chunk) = &prop.value {
+                            let val = self
+                                .eval_chunk_with_collectors(
+                                    instance_path,
+                                    &comp.name,
+                                    None,
+                                    chunk,
+                                    &style_locals,
+                                    parent_events,
+                                    &mut dummy_cmds,
+                                    &mut dummy_routes,
+                                    Some(collectors),
+                                    node_path,
+                                )
+                                .to_display_string();
+                            style_props.insert(
+                                format!("{}--{}", state_slug, css_var_slug(&prop.name)),
+                                val,
+                            );
+                        }
+                    }
+                }
             }
         }
         (classes, style_props)
@@ -1327,8 +1352,10 @@ impl Vm {
                         Some(collectors),
                         &attr_site,
                     );
-                    rendered_attrs.insert(attr.name.clone(), val.to_display_string());
-                    rendered_props.insert(attr.name.clone(), val);
+                    if !matches!(val, Value::Null) {
+                        rendered_attrs.insert(attr.name.clone(), val.to_display_string());
+                        rendered_props.insert(attr.name.clone(), val);
+                    }
                 }
 
                 let mut event_names = Vec::new();
@@ -3462,6 +3489,46 @@ fn eval_builtin_method(recv: &Value, name: &str, args: &[Value]) -> Value {
         (Value::String(s), "toLower") => Value::String(s.to_lowercase()),
         (Value::String(s), "toUpper") => Value::String(s.to_uppercase()),
         (Value::String(s), "trim") => Value::String(s.trim().to_string()),
+        (v, "padStart") => {
+            let s = v.to_display_string();
+            let width = args
+                .first()
+                .and_then(Value::as_f64)
+                .map(|n| n.max(0.0) as usize)
+                .unwrap_or(0);
+            let fill = args
+                .get(1)
+                .map(Value::to_display_string)
+                .filter(|f| !f.is_empty())
+                .unwrap_or_else(|| " ".to_string());
+            let cur_len = s.chars().count();
+            if cur_len >= width {
+                Value::String(s)
+            } else {
+                let pad_chars: String = fill.chars().cycle().take(width - cur_len).collect();
+                Value::String(format!("{}{}", pad_chars, s))
+            }
+        }
+        (v, "padEnd") => {
+            let s = v.to_display_string();
+            let width = args
+                .first()
+                .and_then(Value::as_f64)
+                .map(|n| n.max(0.0) as usize)
+                .unwrap_or(0);
+            let fill = args
+                .get(1)
+                .map(Value::to_display_string)
+                .filter(|f| !f.is_empty())
+                .unwrap_or_else(|| " ".to_string());
+            let cur_len = s.chars().count();
+            if cur_len >= width {
+                Value::String(s)
+            } else {
+                let pad_chars: String = fill.chars().cycle().take(width - cur_len).collect();
+                Value::String(format!("{}{}", s, pad_chars))
+            }
+        }
         (Value::Float(f), "round") => Value::Int(f.round() as i64),
         (Value::Int(n), "round") => Value::Int(*n),
         (Value::Float(f), "floor") => Value::Int(f.floor() as i64),

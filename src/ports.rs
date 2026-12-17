@@ -1839,6 +1839,22 @@ fn parse_scanned_style_body(src: &str, body_start: usize, body_end: usize) -> Sc
             found_indent = true;
         }
 
+        // Direct pseudo-state shorthand `:hover { ... }`, `:focus { ... }`, `:disabled { ... }`
+        if src.as_bytes()[i] == b':' {
+            i += 1;
+            while i < body_end && (is_ident_char(src.as_bytes()[i]) || src.as_bytes()[i] == b'-') {
+                i += 1;
+            }
+            skip_ws_and_comments(src, &mut i, body_end);
+            if i < body_end && src.as_bytes()[i] == b'{' {
+                if let Some(arm_end) = find_matching_brace(src, i) {
+                    top_props.extend(scan_props_in_range(src, i + 1, arm_end));
+                    i = arm_end + 1;
+                    continue;
+                }
+            }
+        }
+
         if src.as_bytes()[i..body_end].starts_with(b"when")
             && i + 4 < body_end
             && src.as_bytes()[i + 4].is_ascii_whitespace()

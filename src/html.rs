@@ -75,6 +75,7 @@ pub fn compile_css(bundle: &Bundle) -> String {
             }
         }
         for srule in &style.state_rules {
+            let state_slug = format!("{}--{}", style_slug, css_var_slug(&srule.state));
             let pseudo = match srule.state.as_str() {
                 "hover" => ":hover",
                 "focus" => ":focus-visible",
@@ -82,13 +83,13 @@ pub fn compile_css(bundle: &Bundle) -> String {
                 "disabled" => ":disabled",
                 other => {
                     css.push_str(&format!(".{}:{} {{\n", style.class_name, other));
-                    write_css_props(&srule.props, &style_slug, "  ", &mut css);
+                    write_css_props(&srule.props, &state_slug, "  ", &mut css);
                     css.push_str("}\n");
                     continue;
                 }
             };
             css.push_str(&format!(".{}{} {{\n", style.class_name, pseudo));
-            write_css_props(&srule.props, &style_slug, "  ", &mut css);
+            write_css_props(&srule.props, &state_slug, "  ", &mut css);
             css.push_str("}\n");
         }
     }
