@@ -268,6 +268,15 @@ impl Vm {
         self.dirty_signals.insert(key);
     }
 
+    /// Force a full re-render against the current bundle (e.g. after state-preserving hot reload),
+    /// clearing cached subtrees and reconciling patches/demands/listeners.
+    pub fn force_rerender(&mut self) -> OutputBatch {
+        self.component_cache.clear();
+        self.dirty_signals.clear();
+        self.has_rendered = false;
+        self.reconcile(Vec::new(), Vec::new(), Vec::new())
+    }
+
     /// Core ABI 3: Dispatch an external InputEvent and produce UI patches, demand diffs,
     /// listener diffs, commands, and route navigation ops.
     /// Automatically skips re-rendering when no tracked signal actually changed!

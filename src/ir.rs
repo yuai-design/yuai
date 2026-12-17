@@ -38,6 +38,7 @@ pub const PORTABLE_PRIMITIVES: &[&str] = &[
     "Link",
     "Button",
     "Input",
+    "Textarea",
     "Select",
     "Option",
     "Checkbox",

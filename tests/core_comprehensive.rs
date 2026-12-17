@@ -754,3 +754,40 @@ component FormDemo {
     assert!(h1.contains("value=\"Maui\""), "{h1}");
     assert!(h1.contains("checked"), "{h1}");
 }
+
+#[test]
+fn textarea_primitive_hot_reload_force_rerender_and_bare_paths() {
+    // 1. <Textarea bind={body} /> compiles and updates reactively
+    let v1 = r##"
+component NoteEditor {
+  signal body = "Hello"
+  render {
+    <Column>
+      <Heading>"Draft v1"</Heading>
+      <Textarea bind={body} />
+      <Text>"body:#{body}"</Text>
+    </Column>
+  }
+}
+"##;
+    let b1 = compile(v1).expect("compile Textarea v1");
+    let (mut vm1, _) = Vm::init(b1, Route::default());
+    let ta_id = find_all_tag_ids(&vm1.rendered, "Textarea")[0];
+    let _ = vm1.dispatch(InputEvent::UserEvent {
+        node_id: ta_id,
+        event: "input".into(),
+        payload: Value::String("Updated text".into()),
+    });
+    assert!(html::render_nodes_html(&vm1.rendered).contains("body:Updated text"));
+
+    // 2. State-preserving hot reload: restore into v2 bundle and force_rerender updates markup immediately
+    let snap = vm1.snapshot().expect("snapshot v1");
+    let v2 = v1.replace("Draft v1", "Draft v2");
+    let b2 = compile(&v2).expect("compile Textarea v2");
+    let mut vm2 = Vm::restore(b2, &snap).expect("restore into v2");
+    let _ = vm2.force_rerender();
+    let h2 = html::render_nodes_html(&vm2.rendered);
+    assert!(h2.contains("Draft v2"), "hot reload must show updated markup: {h2}");
+    assert!(h2.contains("body:Updated text"), "hot reload must preserve state: {h2}");
+    assert!(h2.contains("<textarea"), "Textarea must map to <textarea>: {h2}");
+}

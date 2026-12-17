@@ -1,5 +1,5 @@
 #[cfg(feature = "compiler")]
-use crate::compiler;
+use crate::{compiler, highlight, ports};
 use crate::html;
 use crate::ir::Bundle;
 use crate::protocol::{InputEvent, JsonInputEvent, Route};
@@ -15,6 +15,81 @@ pub fn compile_source(source: &str) -> Result<Vec<u8>, JsValue> {
     bundle
         .to_bytes()
         .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Compile and run port/style lint checks on `.yuai` source, returning structured JSON diagnostics
+/// (`{ ok, diagnostics: [{ severity, code, line, col, message, prop_name?, missing_on?, supported_on? }] }`).
+#[cfg(feature = "compiler")]
+#[wasm_bindgen]
+pub fn check_source_json(source: &str, targets_json: Option<String>) -> String {
+    let targets: Vec<String> = targets_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| vec!["web".into(), "ios".into(), "tui".into()]);
+
+    match compiler::compile(source) {
+        Err(err) => serde_json::json!({
+            "ok": false,
+            "diagnostics": [{
+                "severity": "error",
+                "code": "E0001",
+                "line": err.line,
+                "col": err.col,
+                "message": err.message,
+            }]
+        })
+        .to_string(),
+        Ok(_) => {
+            let mut diags = Vec::new();
+            if let Ok(port_diags) = ports::check_source(source, &targets) {
+                for d in port_diags {
+                    let message = match d.code {
+                        "E0104" => format!(
+                            "component `<{}>` is not provided by: {} (provided by: {})",
+                            d.prop_name,
+                            d.missing_on.join(", "),
+                            d.supported_on.join(", ")
+                        ),
+                        "E0105" | "E0106" => d.detail.clone().unwrap_or_else(|| {
+                            format!(
+                                "style property `{}` invalid on {}",
+                                d.prop_name,
+                                d.missing_on.join(", ")
+                            )
+                        }),
+                        _ => format!(
+                            "style property `{}` is not supported on: {} (wrap in `when target`)",
+                            d.prop_name,
+                            d.missing_on.join(", ")
+                        ),
+                    };
+                    diags.push(serde_json::json!({
+                        "severity": "warning",
+                        "code": d.code,
+                        "line": d.line,
+                        "col": d.col,
+                        "message": message,
+                        "prop_name": d.prop_name,
+                        "missing_on": d.missing_on,
+                        "supported_on": d.supported_on,
+                    }));
+                }
+            }
+            serde_json::json!({
+                "ok": true,
+                "diagnostics": diags,
+            })
+            .to_string()
+        }
+    }
+}
+
+/// Tokenize `.yuai` source into semantic syntax-highlighting tokens (`[{ kind, text }]`).
+#[cfg(feature = "compiler")]
+#[wasm_bindgen]
+pub fn tokenize_yuai_json(source: &str) -> String {
+    let tokens = highlight::tokenize(source, "yuai");
+    serde_json::to_string(&tokens).unwrap_or_else(|_| "[]".into())
 }
 
 /// Sign `.ysnap` bytes with HMAC-SHA256 for safe stateless round-trips through untrusted clients.

@@ -571,7 +571,10 @@ pub fn discover_project_config(start_path: &std::path::Path) -> ProjectConfig {
     let mut dir = if start_path.is_dir() {
         Some(start_path)
     } else {
-        start_path.parent()
+        start_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| Some(std::path::Path::new(".")))
     };
     while let Some(d) = dir {
         let cfg_path = d.join("yuai.toml");

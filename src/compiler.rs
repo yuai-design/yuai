@@ -94,7 +94,10 @@ pub fn compile_file_with_options(
     manifest_bundles: &[Bundle],
     active_targets: Option<&[crate::protocol::Target]>,
 ) -> Result<Bundle, CompileError> {
-    let root_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let root_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let entry_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
     let mut files = Vec::new();

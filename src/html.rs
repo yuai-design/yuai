@@ -250,6 +250,7 @@ fn map_tag(tag: &str) -> (&str, Option<&'static str>) {
         "Link" => ("a", None),
         "Button" => ("button", None),
         "Input" => ("input", None),
+        "Textarea" => ("textarea", None),
         "Select" => ("select", None),
         "Option" => ("option", None),
         "Checkbox" => ("input", None),

@@ -65,9 +65,7 @@ pub fn run_dev_server(
                             Some(restored) => restored,
                             None => Vm::init_with_target(new_bundle, Route::default(), Target::web_desktop()).0,
                         };
-                        let batch = next_vm.dispatch(InputEvent::TargetChanged {
-                            target: Target::web_desktop(),
-                        });
+                        let batch = next_vm.force_rerender();
                         let fx = st.fixtures.clone();
                         resolve_fixtures(&mut next_vm, &batch.demands, &fx);
                         st.vm = next_vm;
