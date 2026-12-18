@@ -33,7 +33,7 @@ pub fn compile_with_ports(source: &str, extra_ports: &[PortDef]) -> Result<Bundl
 }
 
 /// Compile a `.yuai` source string with external manifests, optional precompiled manifest bundles
-/// (e.g. `module std` adapters shipped inside `.port.yuai` files), and optional active target filtering
+/// (e.g. `module generic` adapters shipped inside `.port.yuai` files), and optional active target filtering
 /// (which prunes inactive `when target` arms so unloaded platform manifests are not required).
 pub fn compile_with_options(
     source: &str,
@@ -87,7 +87,7 @@ pub fn compile_file_with_ports(path: &Path, extra_ports: &[PortDef]) -> Result<B
     compile_file_with_options(path, extra_ports, &[], None)
 }
 
-/// Compile a `.yuai` project with explicit manifests, manifest bundles (`module std`), and optional active targets.
+/// Compile a `.yuai` project with explicit manifests, manifest bundles (`module generic`), and optional active targets.
 pub fn compile_file_with_options(
     path: &Path,
     extra_ports: &[PortDef],
@@ -367,18 +367,18 @@ fn compile_parsed_modules(
         }
     }
 
-    // Register all portable standard library primitives under the `std` namespace
-    // so they must be qualified (`<std.Column>`) or imported (`use std.{Column, Row}` / `use std.*`).
+    // Register all portable generic UI primitives under the `generic` namespace
+    // so they must be qualified (`<generic.Column>`) or imported (`use generic.{Column, Row}` / `use generic.*`).
     for &prim in crate::ir::PORTABLE_PRIMITIVES {
-        let q = format!("std::{}", prim);
+        let q = format!("generic::{}", prim);
         global_symbols.insert(q);
-        let members = ns_members.entry("std".to_string()).or_default();
+        let members = ns_members.entry("generic".to_string()).or_default();
         if !members.iter().any(|m| m == prim) {
             members.push(prim.to_string());
         }
     }
 
-    // Register components/styles/enums/functions from loaded manifest bundles (e.g. `module std` inside `.port.yuai`)
+    // Register components/styles/enums/functions from loaded manifest bundles (e.g. `module generic` inside `.port.yuai`)
     for mb in manifest_bundles {
         for c in &mb.components {
             global_symbols.insert(c.name.clone());
@@ -708,8 +708,8 @@ fn compile_parsed_modules(
         }
     }
 
-    // Merge `module std` (and other module components) shipped inside loaded `.port.yuai` / `.port.json` bundles.
-    // When multiple targets define the same component (e.g. `std::Image`), auto-merge into a `WhenTarget` dispatch!
+    // Merge `module generic` (and other module components) shipped inside loaded `.port.yuai` / `.port.json` bundles.
+    // When multiple targets define the same component (e.g. `generic::Image`), auto-merge into a `WhenTarget` dispatch!
     if !manifest_bundles.is_empty() {
         let mut per_comp_arms: std::collections::BTreeMap<
             String,
@@ -766,13 +766,13 @@ fn compile_parsed_modules(
             }
         }
         for (_, (mut comp, mut arms)) in per_comp_arms {
-            // If this is a portable `std::*` primitive with target-specific adapters (e.g. `ios`),
+            // If this is a portable `generic::*` primitive with target-specific adapters (e.g. `ios`),
             // synthesize a fallback `TargetPredicate::Any` arm that renders the portable element
             // directly so targets without a custom adapter (e.g. `web`, `tui`) still render it
             // with all props, events, styles, and slotted children intact!
             if let Some(prim) = comp
                 .name
-                .strip_prefix("std::")
+                .strip_prefix("generic::")
                 .filter(|p| crate::ir::is_portable_primitive(p))
             {
                 if !arms.iter().any(|(p, _)| *p == TargetPredicate::Any) {
@@ -1649,19 +1649,19 @@ fn resolve_ui_scopes(
                 }
 
                 // Enforce explicit namespace or `use` import: zero implicit global components.
-                if let Some(prim) = tag.strip_prefix("std::").map(str::to_string) {
+                if let Some(prim) = tag.strip_prefix("generic::").map(str::to_string) {
                     if is_portable_primitive(&prim) {
                         *tag = prim;
                     } else {
                         return Err(CompileError {
-                            message: format!("undefined component `<std.{prim}>`"),
+                            message: format!("undefined component `<generic.{prim}>`"),
                             line: 1,
                             col: 1,
                         });
                     }
                 } else if !tag.contains("::") {
                     if let Some(resolved) = scope.get(tag.as_str()) {
-                        if let Some(prim) = resolved.strip_prefix("std::") {
+                        if let Some(prim) = resolved.strip_prefix("generic::") {
                             if is_portable_primitive(prim) {
                                 *tag = prim.to_string();
                             }
@@ -1671,7 +1671,7 @@ fn resolve_ui_scopes(
                     } else if is_portable_primitive(tag) {
                         return Err(CompileError {
                             message: format!(
-                                "undefined component `<{tag}>`; qualify it as `<std.{tag}>` or import it with `use std.{tag}` (or `use std.*`)"
+                                "undefined component `<{tag}>`; qualify it as `<generic.{tag}>` or import it with `use generic.{tag}` (or `use generic.*`)"
                             ),
                             line: 1,
                             col: 1,
@@ -1748,8 +1748,8 @@ fn resolve_ui_scopes(
                 children,
             } => {
                 *name = resolve_name(name, scope);
-                // Support aliased std imports like `use std.{Button as Btn}; <Btn>`
-                if let Some(prim) = name.strip_prefix("std::").map(str::to_string) {
+                // Support aliased generic imports like `use generic.{Button as Btn}; <Btn>`
+                if let Some(prim) = name.strip_prefix("generic::").map(str::to_string) {
                     if is_portable_primitive(&prim) {
                         for sref in style_ref.iter_mut().chain(extra_styles.iter_mut()) {
                             if let Some(resolved) = scope.get(sref.name.as_str()) {
@@ -3806,7 +3806,7 @@ impl<'a> Parser<'a> {
         let mut events = Vec::new();
         let mut props = Vec::new();
         let last_seg = tag.rsplit("::").next().unwrap_or(&tag);
-        let std_base = tag.strip_prefix("std::").unwrap_or(&tag);
+        let generic_base = tag.strip_prefix("generic::").unwrap_or(&tag);
         let is_slot_fill = tag == "Slot";
         let is_component = !is_slot_fill
             && last_seg
@@ -3814,7 +3814,7 @@ impl<'a> Parser<'a> {
                 .next()
                 .map(|c| c.is_uppercase())
                 .unwrap_or(false)
-            && !is_portable_primitive(std_base);
+            && !is_portable_primitive(generic_base);
 
         loop {
             self.skip_ws();
@@ -3829,9 +3829,9 @@ impl<'a> Parser<'a> {
                 self.expect_str("{")?;
                 let var_name = self.parse_ident()?;
                 self.expect_str("}")?;
-                let is_bool_control = matches!(std_base, "Checkbox" | "Toggle");
+                let is_bool_control = matches!(generic_base, "Checkbox" | "Toggle");
                 let value_attr = if is_bool_control { "checked" } else { "value" };
-                let event_name = if is_bool_control || std_base == "Select" {
+                let event_name = if is_bool_control || generic_base == "Select" {
                     "change"
                 } else {
                     "input"

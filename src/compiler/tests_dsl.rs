@@ -17,7 +17,7 @@ pub(super) fn resolve(
         let mut name = p.name.as_str();
         while !symbols.contains(name)
             && !name
-                .strip_prefix("std::")
+                .strip_prefix("generic::")
                 .is_some_and(crate::ir::is_portable_primitive)
         {
             let Some((prefix, style)) = name.rsplit_once("::") else {
@@ -31,7 +31,7 @@ pub(super) fn resolve(
             resolved
         } else {
             resolved
-                .strip_prefix("std::")
+                .strip_prefix("generic::")
                 .filter(|prim| crate::ir::is_portable_primitive(prim))
                 .map(str::to_string)
                 .unwrap_or(resolved)

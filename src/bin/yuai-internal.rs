@@ -137,8 +137,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             port_manifests,
             port_only,
         } => {
+            let is_manifest = input
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.ends_with(".port.yuai") || n.ends_with(".pack.yuai"));
             let bundle = if input.extension().and_then(|s| s.to_str()) == Some("ybc") {
                 Bundle::from_bytes(&fs::read(&input)?)?
+            } else if is_manifest {
+                let src = fs::read_to_string(&input)?;
+                let extra_ports = if !port_manifests.is_empty() {
+                    yuai::ports::load_port_manifests(&port_manifests)?
+                } else {
+                    Vec::new()
+                };
+                yuai::compiler::compile_with_ports(&src, &extra_ports)?
             } else if !port_manifests.is_empty() {
                 let extra_ports = yuai::ports::load_port_manifests(&port_manifests)?;
                 compile_file_with_ports(&input, &extra_ports)?

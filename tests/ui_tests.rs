@@ -29,7 +29,7 @@ fn local_subject_helpers_events_styles_and_named_slots() {
     pass(
         compile(
             r##"
-use std.*
+use generic.*
 fun twice(n: Int): Int { n * 2 }
 test "module pure helper" { expect twice(4) == 8 }
 component Editor {
@@ -59,7 +59,7 @@ component Editor {
   }
 }
 module nested {
-  use std.*
+  use generic.*
   component Greeting {
     property name: String = "Hello"
     fun render { <Text>{name}</Text> }
@@ -78,7 +78,7 @@ test "external mount" {
 }
 
 const TASKS: &str = r#"
-use std.*
+use generic.*
 schema Task { id: Int title: String }
 source Tasks {
   query list(project: Int): List(Task)
@@ -189,7 +189,7 @@ provide Tasks.list(project: 7) []
         "invalidation",
     );
     fails(
-        r#"use std.*
+        r#"use generic.*
 source Jobs { command run(): Bool }
 component Main { fun render { <Button onClick={Jobs.run()} /> }}
 test "ambiguous" { render <Main /> send click() <Button /> send click() <Button /> provide Jobs.run() true }"#,
@@ -202,7 +202,7 @@ fn host_inputs_and_stream_delivery() {
     pass(
         compile(
             r#"
-use std.*
+use generic.*
 source Feed { stream rows(): Any stream cpu(): Int }
 component App {
   state open = false
@@ -248,7 +248,7 @@ fn real_component_cache_reuses_inspection_and_public_bindings() {
     pass(
         compile(
             r#"
-use std.*
+use generic.*
 component Choice {
   property label: String
   event pick(value: String)
@@ -322,7 +322,7 @@ port web {
     slot default
   }
 }
-module std {
+module generic {
   component Button {
     property label: String = ""
     property disabled: Bool = false
@@ -342,7 +342,7 @@ port gtk4 {
     event click()
   }
 }
-module std {
+module generic {
   component Button {
     property label: String = ""
     property disabled: Bool = false
@@ -370,26 +370,26 @@ pack adwaita for gtk4 {
 component Main {
   state disabled = false
   fun render {
-    <std::Button label="Delete" disabled={disabled} onClick={disabled = true} />
+    <generic::Button label="Delete" disabled={disabled} onClick={disabled = true} />
     {when target {
       pack(adwaita) => <adwaita::Banner title="Refreshing" onButtonClick={disabled = false} />
-      _ => <std.Text>"Fallback"</std.Text>
+      _ => <generic.Text>"Fallback"</generic.Text>
     }}
   }
   test "local profile" {
     render target gtk4 packs [adwaita]
     expect <adwaita::Banner title="Refreshing" />
-    send click() <std::Button label="Delete" />
+    send click() <generic::Button label="Delete" />
     expect <gtk4::Button label="Delete" sensitive={false} />
     send buttonClick() <adwaita::Banner />
-    expect <std::Button disabled={false} />
+    expect <generic::Button disabled={false} />
   }
 }
 test "switch profiles" {
   render <Main /> target web route "/tasks"
   expect <web::button disabled={false}>"Delete"</web::button>
   send click() <web::button />
-  expect <std::Button label="Delete" disabled={true} />
+  expect <generic::Button label="Delete" disabled={true} />
   send target(gtk4)
   expect "Fallback"
   expect_not <adwaita::Banner />
@@ -430,7 +430,7 @@ fn failed_queries_and_raw_streams_use_the_live_host_boundary() {
     pass(
         compile(
             r#"
-use std.*
+use generic.*
 source Data { query first(): String stream count(): Int }
 component Main {
   state active = true
@@ -460,7 +460,7 @@ component Main {
         .unwrap(),
     );
     fails(
-        r#"use std.*
+        r#"use generic.*
 component App { fun render { <Text>"Saved changes"</Text> }
       test "exact" { expect "Saved" }
     }"#,
@@ -473,7 +473,7 @@ fn scoped_input_public_events_and_invalid_mounts() {
     pass(
         compile(
             r#"
-use std.*
+use generic.*
 component Field {
   event valueChanged(id: Int, text: String)
   state draft = ""

@@ -396,7 +396,7 @@ pub fn load_port_manifests(paths: &[std::path::PathBuf]) -> Result<Vec<PortDef>,
     Ok(out)
 }
 
-/// Load external manifests returning both `PortDef`s AND any compiled `Bundle`s (for `module std` adapters).
+/// Load external manifests returning both `PortDef`s AND any compiled `Bundle`s (for `module generic` adapters).
 pub fn load_manifest_bundles(
     paths: &[std::path::PathBuf],
 ) -> Result<(Vec<PortDef>, Vec<Bundle>), String> {
@@ -1077,7 +1077,7 @@ pub fn check_source_with_ports(
     check_source_with_config(source, target_names, extra_ports, &[], None)
 }
 
-/// Check a `.yuai` source string with explicit ports, manifest bundles (`module std`), and optional `ProjectConfig`.
+/// Check a `.yuai` source string with explicit ports, manifest bundles (`module generic`), and optional `ProjectConfig`.
 pub fn check_source_with_config(
     source: &str,
     target_names: &[String],

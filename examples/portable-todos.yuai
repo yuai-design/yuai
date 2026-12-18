@@ -1,4 +1,4 @@
-use std.*
+use generic.*
 
 target compact = form(mobile) || width < 640
 
