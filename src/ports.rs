@@ -1219,7 +1219,12 @@ fn check_style_on_component(
                 {
                     continue;
                 }
-                if let Some(schema) = allowed_map.get(&prop.name) {
+                let schema_opt = allowed_map.get(&prop.name).or_else(|| {
+                    canonical_style_aliases(&prop.name)
+                        .iter()
+                        .find_map(|alias| allowed_map.get(*alias))
+                });
+                if let Some(schema) = schema_opt {
                     if let StyleValue::Static(raw_val) = &prop.value {
                         if let Err(reason) = schema.validate(raw_val, &p.style_types) {
                             let (line_no, col_no, line_text) =
@@ -2069,4 +2074,22 @@ fn line_col_of(src: &str, pos: usize) -> (usize, usize) {
     let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
     let col = pos - line_start_of(src, pos) + 1;
     (line, col)
+}
+
+/// Canonical cross-target style property aliases so portable style blocks work cleanly
+/// across ports that use platform-native spellings (e.g. `corner-radius` vs `border-radius`).
+fn canonical_style_aliases(name: &str) -> &'static [&'static str] {
+    match name {
+        "border-radius" => &["corner-radius"],
+        "corner-radius" => &["border-radius"],
+        "max-lines" => &["line-limit"],
+        "line-limit" => &["max-lines"],
+        "box-shadow" => &["shadow", "shadow-elevation", "elevation"],
+        "shadow" => &["box-shadow", "shadow-elevation", "elevation"],
+        "shadow-elevation" => &["elevation", "shadow", "box-shadow"],
+        "elevation" => &["shadow-elevation", "shadow", "box-shadow"],
+        "background" => &["background-color"],
+        "background-color" => &["background"],
+        _ => &[],
+    }
 }

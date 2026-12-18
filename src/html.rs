@@ -57,7 +57,7 @@ pub fn compile_css(bundle: &Bundle) -> String {
             write_css_props(&style.props, &style_slug, "  ", &mut css);
             css.push_str("}\n");
         }
-        for rule in &style.rules {
+        for (rule_idx, rule) in style.rules.iter().enumerate() {
             match lower_web_media(&rule.predicate, &bundle.targets, &bundle.ports) {
                 WebMedia::Never => {}
                 WebMedia::Always => {
@@ -68,9 +68,10 @@ pub fn compile_css(bundle: &Bundle) -> String {
                     css.push_str("}\n");
                 }
                 WebMedia::Media(query) => {
+                    let rule_slug = format!("{}--r{}", style_slug, rule_idx);
                     css.push_str(&format!("@media {} {{\n", query));
                     css.push_str(&format!("  .{} {{\n", style.class_name));
-                    write_css_props(&rule.props, &style_slug, "    ", &mut css);
+                    write_css_props(&rule.props, &rule_slug, "    ", &mut css);
                     css.push_str("  }\n}\n");
                 }
             }
@@ -158,13 +159,13 @@ fn map_css_prop_name(name: &str) -> &str {
     }
 }
 
-enum WebMedia {
+pub(crate) enum WebMedia {
     Always,
     Never,
     Media(String),
 }
 
-fn lower_web_media(pred: &TargetPredicate, named: &[TargetDef], ports: &[PortDef]) -> WebMedia {
+pub(crate) fn lower_web_media(pred: &TargetPredicate, named: &[TargetDef], ports: &[PortDef]) -> WebMedia {
     match pred {
         TargetPredicate::Any => WebMedia::Always,
         TargetPredicate::Port(p) => {

@@ -1225,9 +1225,46 @@ impl Vm {
                 if !sdef.rules.is_empty() {
                     self.record_dep(SignalKey::Target);
                     let named_targets = self.bundle.targets.clone();
-                    for rule in &sdef.rules {
-                        if self.target.matches(&rule.predicate, &named_targets) {
-                            for prop in &rule.props {
+                    let is_web = self.target.port == "web";
+                    for (rule_idx, rule) in sdef.rules.iter().enumerate() {
+                        let is_web_media = is_web
+                            && matches!(
+                                crate::html::lower_web_media(
+                                    &rule.predicate,
+                                    &named_targets,
+                                    &self.bundle.ports
+                                ),
+                                crate::html::WebMedia::Media(_)
+                            );
+                        let matched = self.target.matches(&rule.predicate, &named_targets);
+                        for prop in &rule.props {
+                            if is_web_media {
+                                if let StyleValue::Dynamic(chunk) = &prop.value {
+                                    let val = self
+                                        .eval_chunk_with_collectors(
+                                            instance_path,
+                                            &comp.name,
+                                            None,
+                                            chunk,
+                                            &style_locals,
+                                            parent_events,
+                                            &mut dummy_cmds,
+                                            &mut dummy_routes,
+                                            Some(collectors),
+                                            node_path,
+                                        )
+                                        .to_display_string();
+                                    style_props.insert(
+                                        format!(
+                                            "{}--r{}--{}",
+                                            style_slug,
+                                            rule_idx,
+                                            css_var_slug(&prop.name)
+                                        ),
+                                        val,
+                                    );
+                                }
+                            } else if matched {
                                 let val = match &prop.value {
                                     StyleValue::Static(s) => s.clone(),
                                     StyleValue::Dynamic(chunk) => self

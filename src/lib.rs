@@ -2,6 +2,8 @@
 pub mod codegen;
 #[cfg(feature = "compiler")]
 pub mod compiler;
+#[cfg(feature = "compiler")]
+pub mod conformance;
 #[cfg(feature = "cli")]
 pub mod dev;
 pub mod ffi;
@@ -2679,6 +2681,65 @@ component Main {
         });
         let h3 = html::render_nodes_html(&vm.rendered);
         assert!(h3.contains("Aloha — “compact” • http:503:busy"), "got: {h3}");
+    }
+
+    #[test]
+    fn parameterized_style_when_target_does_not_clobber_base_var() {
+        let src = r##"
+component Main {
+  signal selected = true
+
+  style row(active: Bool) {
+    background: #{active ? "#191f30" : "#12161f"};
+    when target {
+      Target.scheme == "light" => {
+        background: #{active ? "#eef2ff" : "#ffffff"};
+      }
+    }
+  }
+
+  render {
+    <Row::row(selected)><Text>"ENG-101"</Text></Row>
+  }
+}
+"##;
+        let bundle = compile(src).expect("compile");
+        let css = html::compile_css(&bundle);
+        assert!(css.contains("background: var(--y-row--background);"), "css:\n{css}");
+        assert!(css.contains("background: var(--y-row--r0--background);"), "css:\n{css}");
+
+        let (vm, _) = Vm::init(bundle, Route { path: "/".into(), params: BTreeMap::new() });
+        let html_out = html::render_nodes_html(&vm.rendered);
+        assert!(html_out.contains("--y-row--background: #191f30"), "html:\n{html_out}");
+        assert!(html_out.contains("--y-row--r0--background: #eef2ff"), "html:\n{html_out}");
+    }
+
+    #[test]
+    fn user_component_forwards_caller_style_into_when_target_root() {
+        let src = r#"
+component Card {
+  render {
+    {when target {
+      Target.port == "ios" => <Column><slot /></Column>
+      _ => <Box><slot /></Box>
+    }}
+  }
+}
+
+component Main {
+  style outer {
+    padding: 16px;
+  }
+  render {
+    <Card::outer><Text>"Inside"</Text></Card>
+  }
+}
+"#;
+        let bundle = compile(src).expect("compile");
+        let (vm, _) = Vm::init(bundle, Route { path: "/".into(), params: BTreeMap::new() });
+        let html_out = html::render_nodes_html(&vm.rendered);
+        assert!(html_out.contains("y-Main-outer"), "forwarded style class missing:\n{html_out}");
+        assert!(html_out.contains("Inside"), "slot child missing:\n{html_out}");
     }
 
     fn find_all_tag_ids(nodes: &[RenderedNode], target: &str) -> Vec<u32> {
