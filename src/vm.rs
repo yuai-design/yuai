@@ -2989,6 +2989,12 @@ impl Vm {
                         "form" => Value::String(self.target.form.clone()),
                         "scheme" => Value::String(self.target.scheme.clone()),
                         "width" => Value::Int(self.target.width as i64),
+                        "version" => self
+                            .target
+                            .version
+                            .clone()
+                            .map(Value::String)
+                            .unwrap_or(Value::Null),
                         _ => Value::Null,
                     };
                     stack.push(v);

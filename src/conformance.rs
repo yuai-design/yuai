@@ -395,6 +395,7 @@ mod tests {
                     style_groups: vec!["layout".into()],
                     styles: BTreeMap::new(),
                     omit_styles: vec![],
+                    ..Default::default()
                 },
                 PortComponentDef {
                     name: "Sheet".into(),
@@ -405,12 +406,14 @@ mod tests {
                     style_groups: vec!["layout".into()],
                     styles: BTreeMap::new(),
                     omit_styles: vec![],
+                    ..Default::default()
                 },
             ],
             enums: vec![],
             styles: BTreeSet::new(),
             events: BTreeSet::new(),
             normalizes: BTreeMap::new(),
+            ..Default::default()
         }
     }
 

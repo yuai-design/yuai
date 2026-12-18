@@ -1,7 +1,7 @@
 use crate::compiler;
 use crate::ir::{
-    Bundle, BundleRequires, PortDef, StyleDef, StyleValue, StyleValueSchema, TargetDef,
-    TargetPredicate, PORTABLE_PRIMITIVES,
+    Availability, Bundle, BundleRequires, PortDef, StyleDef, StyleValue, StyleValueSchema,
+    TargetDef, TargetPredicate, Version, PORTABLE_PRIMITIVES,
 };
 use crate::protocol::Target;
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,7 +9,7 @@ use std::fmt;
 
 /// Capability set provided by an output port driver (built-in or user-defined),
 /// optionally extended with 0..N compatible add-on packs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PortCapabilities {
     pub name: String,
     pub sample_target: Target,
@@ -24,6 +24,21 @@ pub struct PortCapabilities {
     pub component_styles: BTreeMap<String, BTreeMap<String, StyleValueSchema>>,
     pub events: BTreeSet<String>,
     pub normalizes: BTreeMap<String, String>,
+    /// Manifest's default deployment floor version (when no project/build-file version is configured).
+    pub default_version: Option<Version>,
+    /// Effective deployment floor version (resolved from CLI > yuai.toml > native build files > manifest default,
+    /// and flow-sensitively narrowed inside `when target { ios >= 17.0 => ... }`).
+    pub active_version: Option<Version>,
+    /// Effective versions for attached packs (e.g. `{"adwaita": 1.4}`).
+    pub active_pack_versions: BTreeMap<String, Version>,
+    /// Component-level availability (`"ios::NavigationStack"` -> `Availability`).
+    pub component_availability: BTreeMap<String, Availability>,
+    /// Property-level availability (`"ios::ScrollView::scrollTargetBehavior"` or `"ios::*::globalProp"`).
+    pub prop_availability: BTreeMap<String, Availability>,
+    /// Event-level availability (`"ios::ScrollView::scrollGeometryChange"` or `"ios::*::globalEvent"`).
+    pub event_availability: BTreeMap<String, Availability>,
+    /// Style-property-level availability (`"ios::ScrollView::prop"` or `"prop"`).
+    pub style_availability: BTreeMap<String, Availability>,
 }
 
 impl PortCapabilities {
@@ -92,6 +107,15 @@ impl PortCapabilities {
             self.packs.push(pack.name.clone());
             self.sample_target.packs.push(pack.name.clone());
         }
+        if let Some(dv) = &pack.default_version {
+            self.active_pack_versions
+                .entry(pack.name.clone())
+                .or_insert_with(|| dv.clone());
+            self.sample_target
+                .pack_versions
+                .entry(pack.name.clone())
+                .or_insert_with(|| dv.to_string());
+        }
         for cap in &pack.capabilities {
             if !self
                 .sample_target
@@ -122,6 +146,21 @@ impl PortCapabilities {
         }
         for e in &pack.global_events {
             self.events.insert(e.name.clone());
+            if !e.availability.is_unbounded() {
+                self.event_availability
+                    .insert(format!("{}::*::{}", pack.name, e.name), e.availability.clone());
+            }
+        }
+        for p in &pack.global_props {
+            if !p.availability.is_unbounded() {
+                self.prop_availability
+                    .insert(format!("{}::*::{}", pack.name, p.name), p.availability.clone());
+            }
+        }
+        for (k, av) in &pack.style_availability {
+            if !av.is_unbounded() && !k.contains("::") {
+                self.style_availability.insert(k.clone(), av.clone());
+            }
         }
         for w in &pack.widgets {
             self.widgets.insert(format!("{}::{}", pack.name, w));
@@ -130,7 +169,43 @@ impl PortCapabilities {
             let qname = format!("{}::{}", pack.name, c.name);
             self.widgets.insert(qname.clone());
             if let Some(allowed) = pack.effective_component_styles(c, Some(&self.style_groups)) {
-                self.component_styles.insert(qname, allowed);
+                self.component_styles.insert(qname.clone(), allowed);
+            }
+            if !c.availability.is_unbounded() {
+                self.component_availability
+                    .insert(qname.clone(), c.availability.clone());
+            }
+            for prop in &c.properties {
+                if !prop.availability.is_unbounded() {
+                    self.prop_availability
+                        .insert(format!("{}::{}", qname, prop.name), prop.availability.clone());
+                }
+            }
+            for ev in &c.events {
+                if !ev.availability.is_unbounded() {
+                    self.event_availability
+                        .insert(format!("{}::{}", qname, ev.name), ev.availability.clone());
+                }
+            }
+            for (sname, av) in &c.style_availability {
+                if !av.is_unbounded() {
+                    self.style_availability
+                        .insert(format!("{}::{}", qname, sname), av.clone());
+                }
+            }
+            for gname in &c.style_groups {
+                if let Some(gav) = pack.style_group_availability.get(gname) {
+                    if let Some(gprops) = pack.style_groups.get(gname) {
+                        for prop_name in gprops.keys() {
+                            let key = format!("{}::{}", qname, prop_name);
+                            let combined = match self.style_availability.get(&key) {
+                                Some(existing) => existing.intersect(gav),
+                                None => gav.clone(),
+                            };
+                            self.style_availability.insert(key, combined);
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -145,18 +220,83 @@ impl PortCapabilities {
         };
         let mut widgets = def.widgets.clone();
         let mut component_styles = BTreeMap::new();
+        let mut component_availability = BTreeMap::new();
+        let mut prop_availability = BTreeMap::new();
+        let mut event_availability = BTreeMap::new();
+        let mut style_availability = BTreeMap::new();
+        for (k, av) in &def.style_availability {
+            if !av.is_unbounded() && !k.contains("::") {
+                style_availability.insert(k.clone(), av.clone());
+            }
+        }
+        for p in &def.global_props {
+            if !p.availability.is_unbounded() {
+                prop_availability
+                    .insert(format!("{}::*::{}", def.name, p.name), p.availability.clone());
+            }
+        }
         for c in &def.components {
             widgets.insert(c.name.clone());
             let qname = format!("{}::{}", def.name, c.name);
             widgets.insert(qname.clone());
             if let Some(allowed) = def.effective_component_styles(c, None) {
-                component_styles.insert(qname, allowed.clone());
+                component_styles.insert(qname.clone(), allowed.clone());
                 component_styles.insert(c.name.clone(), allowed);
+            }
+            if !c.availability.is_unbounded() {
+                component_availability.insert(qname.clone(), c.availability.clone());
+                component_availability.insert(c.name.clone(), c.availability.clone());
+            }
+            for prop in &c.properties {
+                if !prop.availability.is_unbounded() {
+                    prop_availability
+                        .insert(format!("{}::{}", qname, prop.name), prop.availability.clone());
+                }
+            }
+            for ev in &c.events {
+                if !ev.availability.is_unbounded() {
+                    event_availability
+                        .insert(format!("{}::{}", qname, ev.name), ev.availability.clone());
+                }
+            }
+            for (sname, av) in &c.style_availability {
+                if !av.is_unbounded() {
+                    style_availability.insert(format!("{}::{}", qname, sname), av.clone());
+                }
+            }
+            for gname in &c.style_groups {
+                if let Some(gprops) = def.style_groups.get(gname) {
+                    let gav = def.style_group_availability.get(gname);
+                    for prop_name in gprops.keys() {
+                        let group_prop_key = format!("{}::{}", gname, prop_name);
+                        let prop_av = def.style_availability.get(&group_prop_key);
+                        let merged = match (gav, prop_av) {
+                            (Some(a), Some(b)) => Some(a.intersect(b)),
+                            (Some(a), None) => Some(a.clone()),
+                            (None, Some(b)) => Some(b.clone()),
+                            (None, None) => None,
+                        };
+                        if let Some(av) = merged {
+                            if !av.is_unbounded() {
+                                let key = format!("{}::{}", qname, prop_name);
+                                let combined = match style_availability.get(&key) {
+                                    Some(existing) => existing.intersect(&av),
+                                    None => av,
+                                };
+                                style_availability.insert(key, combined);
+                            }
+                        }
+                    }
+                }
             }
         }
         let mut events = def.events.clone();
         for e in &def.global_events {
             events.insert(e.name.clone());
+            if !e.availability.is_unbounded() {
+                event_availability
+                    .insert(format!("{}::*::{}", def.name, e.name), e.availability.clone());
+            }
         }
         Self {
             name: def.name.clone(),
@@ -167,6 +307,8 @@ impl PortCapabilities {
                 width: 1280,
                 capabilities: def.capabilities.clone(),
                 packs: Vec::new(),
+                version: def.default_version.as_ref().map(|v| v.to_string()),
+                pack_versions: BTreeMap::new(),
             },
             packs: Vec::new(),
             protocols: def.protocols.iter().cloned().collect(),
@@ -178,7 +320,118 @@ impl PortCapabilities {
             component_styles,
             events,
             normalizes: def.normalizes.clone(),
+            default_version: def.default_version.clone(),
+            active_version: def.default_version.clone(),
+            active_pack_versions: BTreeMap::new(),
+            component_availability,
+            prop_availability,
+            event_availability,
+            style_availability,
         }
+    }
+
+    /// Return a cloned `PortCapabilities` with its effective version narrowed by `pred` (e.g. `ios >= 17.0`).
+    pub fn narrowed_for_predicate(&self, pred: &TargetPredicate, named: &[TargetDef]) -> Self {
+        let mut out = self.clone();
+        out.apply_version_guard(pred, named);
+        out
+    }
+
+    fn apply_version_guard(&mut self, pred: &TargetPredicate, named: &[TargetDef]) {
+        match pred {
+            TargetPredicate::VersionGte(v) => {
+                let next = match &self.active_version {
+                    Some(cur) if cur >= v => cur.clone(),
+                    _ => v.clone(),
+                };
+                self.sample_target.version = Some(next.to_string());
+                self.active_version = Some(next);
+            }
+            TargetPredicate::PackVersionGte(pack, v) => {
+                let next = match self.active_pack_versions.get(pack) {
+                    Some(cur) if cur >= v => cur.clone(),
+                    _ => v.clone(),
+                };
+                self.sample_target
+                    .pack_versions
+                    .insert(pack.clone(), next.to_string());
+                self.active_pack_versions.insert(pack.clone(), next);
+            }
+            TargetPredicate::And(a, b) => {
+                self.apply_version_guard(a, named);
+                self.apply_version_guard(b, named);
+            }
+            TargetPredicate::Named(name) => {
+                if let Some(def) = named.iter().find(|t| t.name == *name) {
+                    self.apply_version_guard(&def.predicate, named);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Return the owning namespace and effective version for a component (pack version if pack-owned, else port version).
+    pub fn effective_version_for(&self, comp_name: &str) -> (String, Option<&Version>) {
+        if let Some((ns, _)) = comp_name.rsplit_once("::") {
+            if !ns.eq_ignore_ascii_case(&self.name) {
+                if let Some(v) = self
+                    .active_pack_versions
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(ns))
+                    .map(|(_, v)| v)
+                {
+                    return (ns.to_string(), Some(v));
+                }
+                if self.provides_pack(ns) {
+                    return (ns.to_string(), None);
+                }
+            }
+        }
+        (self.name.clone(), self.active_version.as_ref())
+    }
+
+    pub fn lookup_prop_availability(&self, comp_name: &str, prop_name: &str) -> Option<&Availability> {
+        let exact = format!("{}::{}", comp_name, prop_name);
+        if let Some(av) = self.prop_availability.get(&exact) {
+            return Some(av);
+        }
+        let owner = comp_name
+            .rsplit_once("::")
+            .map(|(ns, _)| ns)
+            .unwrap_or(&self.name);
+        let global_key = format!("{}::*::{}", owner, prop_name);
+        self.prop_availability.get(&global_key)
+    }
+
+    pub fn lookup_event_availability(&self, comp_name: &str, event_name: &str) -> Option<&Availability> {
+        let exact = format!("{}::{}", comp_name, event_name);
+        if let Some(av) = self.event_availability.get(&exact) {
+            return Some(av);
+        }
+        if let Some((_, av)) = self
+            .event_availability
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&exact))
+        {
+            return Some(av);
+        }
+        let owner = comp_name
+            .rsplit_once("::")
+            .map(|(ns, _)| ns)
+            .unwrap_or(&self.name);
+        let global_key = format!("{}::*::{}", owner, event_name);
+        self.event_availability
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&global_key))
+            .map(|(_, av)| av)
+    }
+
+    pub fn lookup_style_availability(&self, comp_name: &str, style_prop: &str) -> Option<&Availability> {
+        let exact = format!("{}::{}", comp_name, style_prop);
+        if let Some(av) = self.style_availability.get(&exact) {
+            return Some(av);
+        }
+        self.style_availability.get(style_prop)
     }
 
     /// Export to a serializable `PortDef` (for `.port.json` or `.yuai` codegen).
@@ -189,12 +442,16 @@ impl PortCapabilities {
             for_target: None,
             compatible_targets: Vec::new(),
             form: self.sample_target.form.clone(),
+            default_version: self.default_version.clone(),
             capabilities: self.sample_target.capabilities.clone(),
             protocols: self.protocols.iter().cloned().collect(),
             global_props: Vec::new(),
             global_events: Vec::new(),
             style_types: self.style_types.clone(),
             style_groups: self.style_groups.clone(),
+            style_group_availability: BTreeMap::new(),
+            style_availability: BTreeMap::new(),
+            variant_availability: BTreeMap::new(),
             primitives: self.primitives.clone(),
             widgets: self.widgets.clone(),
             components: Vec::new(),
@@ -434,6 +691,10 @@ pub struct ProjectConfig {
     pub ports: Vec<PortDef>,
     pub manifest_bundles: Vec<Bundle>,
     pub composed_targets: Vec<ComposedTargetConfig>,
+    /// Explicit or auto-detected deployment floor versions per target (e.g. `{"ios": 17.0, "gtk4": 4.10}`).
+    pub target_versions: BTreeMap<String, Version>,
+    /// Explicit or auto-detected minimum versions per pack (e.g. `{"adwaita": 1.4}`).
+    pub pack_versions: BTreeMap<String, Version>,
 }
 
 impl ProjectConfig {
@@ -473,16 +734,40 @@ impl ProjectConfig {
             cfg.manifest_bundles.extend(bs);
         }
 
-        // 2. Composed `[targets.<name>]` sections (`base = "..."`, `packs = ["...", "..."]`)
+        // 2. Composed `[targets.<name>]` sections (`base = "..."`, `packs = ["...", "..."]`, optional `min_version = "..."`)
+        //    and optional `[packs.<name>]` (`min_version = "..."`).
         for (sec_name, body) in &sections {
+            if let Some(pack_name) = sec_name.strip_prefix("packs.") {
+                let pname = pack_name.trim().to_string();
+                if let Some(raw_v) = parse_toml_string_value(body, "min_version") {
+                    let v = Version::parse(&raw_v).ok_or_else(|| {
+                        format!(
+                            "invalid min_version '{}' in [packs.{}] in yuai.toml",
+                            raw_v, pname
+                        )
+                    })?;
+                    cfg.pack_versions.insert(pname, v);
+                }
+                continue;
+            }
             if let Some(target_alias) = sec_name.strip_prefix("targets.") {
                 let alias = target_alias.trim().to_string();
-                let base_rel = parse_toml_string_value(body, "base").ok_or_else(|| {
-                    format!(
-                        "[targets.{}] in yuai.toml is missing `base = \"...\"`",
-                        alias
-                    )
-                })?;
+                if let Some(raw_v) = parse_toml_string_value(body, "min_version") {
+                    let v = Version::parse(&raw_v).ok_or_else(|| {
+                        format!(
+                            "invalid min_version '{}' in [targets.{}] in yuai.toml",
+                            raw_v, alias
+                        )
+                    })?;
+                    cfg.target_versions.insert(alias.clone(), v);
+                }
+                let Some(base_rel) = parse_toml_string_value(body, "base") else {
+                    // Version-only `[targets.<name>]` section without custom `base` manifest
+                    if !cfg.targets.iter().any(|t| t.eq_ignore_ascii_case(&alias)) {
+                        cfg.targets.push(alias);
+                    }
+                    continue;
+                };
                 let base_loaded = load_manifest_file(&base_dir.join(&base_rel), &cfg.ports)?;
                 let base_port = base_loaded
                     .ports
@@ -567,27 +852,203 @@ impl ProjectConfig {
 }
 
 /// Walk up from `start_path` looking for `yuai.toml` and load its targets, ports, packs, and manifest bundles.
+/// Also auto-detects deployment floor versions from surrounding native build files (`Package.swift`, `project.pbxproj`,
+/// `Info.plist`, `build.gradle(.kts)`, `Cargo.toml`, `*.csproj`) so users don't have to duplicate version config.
 pub fn discover_project_config(start_path: &std::path::Path) -> ProjectConfig {
-    let mut dir = if start_path.is_dir() {
-        Some(start_path)
+    let start_dir = if start_path.is_dir() {
+        start_path.to_path_buf()
     } else {
         start_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .or_else(|| Some(std::path::Path::new(".")))
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf()
     };
+    let mut cfg = ProjectConfig::default();
+    let mut project_root = start_dir.clone();
+    let mut dir: Option<&std::path::Path> = Some(start_dir.as_path());
     while let Some(d) = dir {
         let cfg_path = d.join("yuai.toml");
         if cfg_path.is_file() {
             if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
-                if let Ok(cfg) = ProjectConfig::from_toml(&raw, d) {
-                    return cfg;
+                if let Ok(loaded) = ProjectConfig::from_toml(&raw, d) {
+                    cfg = loaded;
+                    project_root = d.to_path_buf();
+                    break;
                 }
             }
         }
         dir = d.parent();
     }
-    ProjectConfig::default()
+    // Auto-detect native build-file target versions (explicit `yuai.toml` entries win).
+    for (target, ver) in detect_target_versions(&project_root) {
+        cfg.target_versions.entry(target).or_insert(ver);
+    }
+    cfg
+}
+
+/// Auto-detect deployment floor versions from native project build files in `project_dir`
+/// (and immediate platform subdirectories like `ios/`, `macos/`, `android/`, `gtk/`, `winui/`).
+pub fn detect_target_versions(project_dir: &std::path::Path) -> BTreeMap<String, Version> {
+    let mut out = BTreeMap::new();
+    let mut search_dirs = vec![project_dir.to_path_buf()];
+    if let Ok(entries) = std::fs::read_dir(project_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if !name.starts_with('.')
+                        && !matches!(name, "target" | "node_modules" | "dist" | "build")
+                    {
+                        search_dirs.push(p);
+                    }
+                }
+            }
+        }
+    }
+    for dir in &search_dirs {
+        // 1. SwiftPM `Package.swift`: `.iOS(.v17)` / `.iOS("17.0")` / `.macOS(.v14)`
+        let pkg_swift = dir.join("Package.swift");
+        if let Ok(raw) = std::fs::read_to_string(&pkg_swift) {
+            if let Some(v) = extract_swift_platform_version(&raw, ".iOS(") {
+                out.entry("ios".to_string()).or_insert(v);
+            }
+            if let Some(v) = extract_swift_platform_version(&raw, ".macOS(") {
+                out.entry("macos".to_string()).or_insert(v);
+            }
+        }
+        // 2. Xcode `*.xcodeproj/project.pbxproj`
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("xcodeproj") {
+                    if let Ok(raw) = std::fs::read_to_string(p.join("project.pbxproj")) {
+                        if let Some(v) = extract_pbxproj_version(&raw, "IPHONEOS_DEPLOYMENT_TARGET") {
+                            out.entry("ios".to_string()).or_insert(v);
+                        }
+                        if let Some(v) = extract_pbxproj_version(&raw, "MACOSX_DEPLOYMENT_TARGET") {
+                            out.entry("macos".to_string()).or_insert(v);
+                        }
+                    }
+                }
+                // 6. .NET / WinUI `*.csproj`: `<TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>`
+                if p.extension().and_then(|e| e.to_str()) == Some("csproj") {
+                    if let Ok(raw) = std::fs::read_to_string(&p) {
+                        if let Some(v) = extract_xml_tag_version(&raw, "TargetPlatformMinVersion") {
+                            out.entry("winui".to_string()).or_insert(v);
+                        }
+                    }
+                }
+            }
+        }
+        // 3. Apple `Info.plist`: `<key>MinimumOSVersion</key><string>17.0</string>`
+        let plist = dir.join("Info.plist");
+        if let Ok(raw) = std::fs::read_to_string(&plist) {
+            if let Some(idx) = raw.find("<key>MinimumOSVersion</key>") {
+                if let Some(v) = extract_xml_tag_version(&raw[idx..], "string") {
+                    out.entry("ios".to_string()).or_insert(v);
+                }
+            }
+        }
+        // 4. Android `build.gradle.kts` / `build.gradle`: `minSdk = 26` / `minSdkVersion 26`
+        for gradle_name in ["build.gradle.kts", "build.gradle"] {
+            if let Ok(raw) = std::fs::read_to_string(dir.join(gradle_name)) {
+                if let Some(v) = extract_gradle_min_sdk(&raw) {
+                    out.entry("android".to_string()).or_insert(v);
+                }
+            }
+        }
+        // 5. Rust GTK4 `Cargo.toml`: `gtk4 = { ..., features = ["v4_10"] }`
+        if let Ok(raw) = std::fs::read_to_string(dir.join("Cargo.toml")) {
+            if let Some(v) = extract_cargo_gtk4_version(&raw) {
+                out.entry("gtk4".to_string()).or_insert(v);
+            }
+        }
+    }
+    out
+}
+
+fn extract_swift_platform_version(raw: &str, marker: &str) -> Option<Version> {
+    let idx = raw.find(marker)?;
+    let after = raw[idx + marker.len()..].trim_start();
+    let end = after.find(')')?;
+    let arg = after[..end].trim();
+    if let Some(stripped) = arg.strip_prefix(".v") {
+        let ver = stripped.replace('_', ".");
+        return Version::parse(&ver);
+    }
+    if let Some(stripped) = arg.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return Version::parse(stripped);
+    }
+    None
+}
+
+fn extract_pbxproj_version(raw: &str, key: &str) -> Option<Version> {
+    for line in raw.lines() {
+        if let Some(idx) = line.find(key) {
+            let after = line[idx + key.len()..].trim_start();
+            if let Some(val) = after.strip_prefix('=') {
+                let cleaned = val.trim().trim_end_matches(';').trim().trim_matches('"');
+                if let Some(v) = Version::parse(cleaned) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_xml_tag_version(raw: &str, tag: &str) -> Option<Version> {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let start = raw.find(&open)? + open.len();
+    let end = raw[start..].find(&close)?;
+    Version::parse(raw[start..start + end].trim())
+}
+
+fn extract_gradle_min_sdk(raw: &str) -> Option<Version> {
+    for line in raw.lines() {
+        for prefix in ["minSdk =", "minSdk=", "minSdk ", "minSdkVersion "] {
+            if let Some(idx) = line.find(prefix) {
+                let rest = &line[idx + prefix.len()..];
+                let num: String = rest
+                    .trim()
+                    .trim_matches(['(', ')'])
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                    .collect();
+                if let Some(v) = Version::parse(&num) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_cargo_gtk4_version(raw: &str) -> Option<Version> {
+    let mut best: Option<Version> = None;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with("gtk4") && t.contains("v4_") {
+            let mut rest = t;
+            while let Some(idx) = rest.find("v4_") {
+                let after = &rest[idx + 1..];
+                let token: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '_')
+                    .collect();
+                let dotted = token.replace('_', ".");
+                if let Some(v) = Version::parse(&dotted) {
+                    if best.as_ref().is_none_or(|b| &v > b) {
+                        best = Some(v);
+                    }
+                }
+                rest = &rest[idx + 3..];
+            }
+        }
+    }
+    best
 }
 
 fn parse_toml_string_value(raw: &str, key: &str) -> Option<String> {
@@ -743,6 +1204,7 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
                 component_styles: BTreeMap::new(),
                 events,
                 normalizes: BTreeMap::new(),
+                ..Default::default()
             })
         }
         "ios" => {
@@ -784,6 +1246,7 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
                 component_styles: BTreeMap::new(),
                 events,
                 normalizes: BTreeMap::new(),
+                ..Default::default()
             })
         }
         "macos" => {
@@ -824,6 +1287,7 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
                 component_styles: BTreeMap::new(),
                 events,
                 normalizes: BTreeMap::new(),
+                ..Default::default()
             })
         }
         "tui" => {
@@ -856,6 +1320,7 @@ pub fn builtin_port(name: &str) -> Option<PortCapabilities> {
                 component_styles: BTreeMap::new(),
                 events,
                 normalizes,
+                ..Default::default()
             })
         }
         _ => None,
@@ -948,6 +1413,10 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    pub fn is_warning(&self) -> bool {
+        self.code.starts_with('W')
+    }
+
     pub fn format_pretty(&self, path: &str) -> String {
         let missing = self.missing_on.join(", ");
         let supported = if self.supported_on.is_empty() {
@@ -976,6 +1445,24 @@ impl Diagnostic {
                 self.prop_name,
                 self.detail.as_deref().unwrap_or(&missing)
             ),
+            "E0107" => format!(
+                "error[{}]: `{}` requires a newer target version ({})\n",
+                self.code,
+                self.prop_name,
+                self.detail.as_deref().unwrap_or(&missing)
+            ),
+            "E0108" => format!(
+                "error[{}]: `{}` was removed in this target version ({})\n",
+                self.code,
+                self.prop_name,
+                self.detail.as_deref().unwrap_or(&missing)
+            ),
+            "W0109" => format!(
+                "warning[{}]: `{}` is deprecated ({})\n",
+                self.code,
+                self.prop_name,
+                self.detail.as_deref().unwrap_or(&missing)
+            ),
             _ => format!(
                 "error[{}]: style property `{}` is not provided by: {}\n",
                 self.code, self.prop_name, missing
@@ -984,7 +1471,7 @@ impl Diagnostic {
         out.push_str(&format!("{}--> {}:{}:{}\n", pad, path, self.line, self.col));
         out.push_str(&format!("{} |\n", pad));
         out.push_str(&format!("{} | {}\n", gutter, self.line_text));
-        if self.code == "E0105" || self.code == "E0106" {
+        if matches!(self.code, "E0105" | "E0106" | "E0107" | "E0108" | "W0109") {
             if let Some(ref d) = self.detail {
                 out.push_str(&format!("{} | {}{} {}\n", pad, caret_pad, carets, d));
             }
@@ -1225,6 +1712,21 @@ fn check_style_on_component(
                         .find_map(|alias| allowed_map.get(*alias))
                 });
                 if let Some(schema) = schema_opt {
+                    if let Some(avail) = p.lookup_style_availability(comp_name, &prop.name) {
+                        let (owner, active_ver) = p.effective_version_for(comp_name);
+                        let (line_no, col_no, line_text) = find_prop_location(lines, &prop.name);
+                        emit_availability_diag(
+                            avail,
+                            &owner,
+                            active_ver,
+                            &prop.name,
+                            &format!("style `{}` on `<{}>`", prop.name, comp_name),
+                            line_no,
+                            col_no,
+                            line_text,
+                            diags,
+                        );
+                    }
                     if let StyleValue::Static(raw_val) = &prop.value {
                         if let Err(reason) = schema.validate(raw_val, &p.style_types) {
                             let (line_no, col_no, line_text) =
@@ -1266,11 +1768,12 @@ fn check_style_on_component(
 
     check_props(&style.props, active_ports, diagnostics);
     for rule in &style.rules {
-        let narrowed: Vec<&PortCapabilities> = active_ports
+        let narrowed_owned: Vec<PortCapabilities> = active_ports
             .iter()
-            .copied()
             .filter(|p| target_matches_port_pred(&p.sample_target, &rule.predicate, &bundle.targets))
+            .map(|p| p.narrowed_for_predicate(&rule.predicate, &bundle.targets))
             .collect();
+        let narrowed: Vec<&PortCapabilities> = narrowed_owned.iter().collect();
         if !narrowed.is_empty() {
             check_props(&rule.props, &narrowed, diagnostics);
         }
@@ -1309,11 +1812,12 @@ fn check_target_components_in_nodes(
             UiNode::WhenTarget { arms } => {
                 let mut matched_earlier: BTreeSet<String> = BTreeSet::new();
                 for (pred, body) in arms {
-                    let narrowed: Vec<&PortCapabilities> = match pred {
+                    let narrowed_owned: Vec<PortCapabilities> = match pred {
                         TargetPredicate::Any => active_ports
                             .iter()
                             .copied()
                             .filter(|p| !matched_earlier.contains(&p.name))
+                            .cloned()
                             .collect(),
                         _ => active_ports
                             .iter()
@@ -1326,11 +1830,17 @@ fn check_target_components_in_nodes(
                                         &bundle.targets,
                                     )
                             })
+                            .map(|p| p.narrowed_for_predicate(pred, &bundle.targets))
                             .collect(),
                     };
-                    for p in &narrowed {
-                        matched_earlier.insert(p.name.clone());
+                    // Only mark a port as fully consumed by an earlier arm if the predicate has
+                    // no version guard (so `ios >= 17.0 => ...; ios => ...` still checks the fallback!).
+                    if !predicate_has_version_guard(pred, &bundle.targets) {
+                        for p in &narrowed_owned {
+                            matched_earlier.insert(p.name.clone());
+                        }
                     }
+                    let narrowed: Vec<&PortCapabilities> = narrowed_owned.iter().collect();
                     check_target_components_in_nodes(
                         bundle,
                         enclosing,
@@ -1345,6 +1855,8 @@ fn check_target_components_in_nodes(
                 name,
                 style_ref,
                 extra_styles,
+                props,
+                events,
                 children,
                 ..
             } => {
@@ -1374,6 +1886,58 @@ fn check_target_components_in_nodes(
                                 supported_on: supported,
                                 detail: None,
                             });
+                        }
+                    }
+                    // Validate version availability for component, props, and events (`E0107`, `E0108`, `W0109`).
+                    let short = name.rsplit("::").next().unwrap_or(name);
+                    let (line_no, col_no, line_text) = find_tag_location(lines, name, short);
+                    for p in active_ports {
+                        if !p.provides_widget(name) {
+                            continue;
+                        }
+                        let (owner, active_ver) = p.effective_version_for(name);
+                        if let Some(avail) = p.component_availability.get(name) {
+                            emit_availability_diag(
+                                avail,
+                                &owner,
+                                active_ver,
+                                name,
+                                &format!("component `<{}>`", name),
+                                line_no,
+                                col_no,
+                                line_text.clone(),
+                                diagnostics,
+                            );
+                        }
+                        for (prop_name, _) in props {
+                            if let Some(avail) = p.lookup_prop_availability(name, prop_name) {
+                                emit_availability_diag(
+                                    avail,
+                                    &owner,
+                                    active_ver,
+                                    prop_name,
+                                    &format!("property `{}` on `<{}>`", prop_name, name),
+                                    line_no,
+                                    col_no,
+                                    line_text.clone(),
+                                    diagnostics,
+                                );
+                            }
+                        }
+                        for ev in events {
+                            if let Some(avail) = p.lookup_event_availability(name, &ev.event) {
+                                emit_availability_diag(
+                                    avail,
+                                    &owner,
+                                    active_ver,
+                                    &ev.event,
+                                    &format!("event `{}` on `<{}>`", ev.event, name),
+                                    line_no,
+                                    col_no,
+                                    line_text.clone(),
+                                    diagnostics,
+                                );
+                            }
                         }
                     }
                     // Validate per-component styles (E0105) & static value schemas (E0106)
@@ -1461,17 +2025,113 @@ fn check_target_components_in_nodes(
     }
 }
 
-fn find_tag_location(lines: &[&str], full: &str, short: &str) -> (usize, usize, String) {
-    let needle_full = format!("<{}", full);
-    let needle_short = format!("<{}", short);
-    for (idx, line) in lines.iter().enumerate() {
-        if let Some(pos) = line.find(&needle_full) {
-            return (idx + 1, pos + 1, (*line).to_string());
+fn predicate_has_version_guard(pred: &TargetPredicate, named: &[TargetDef]) -> bool {
+    match pred {
+        TargetPredicate::VersionGte(_)
+        | TargetPredicate::VersionLt(_)
+        | TargetPredicate::PackVersionGte(_, _)
+        | TargetPredicate::PackVersionLt(_, _) => true,
+        TargetPredicate::And(a, b) | TargetPredicate::Or(a, b) => {
+            predicate_has_version_guard(a, named) || predicate_has_version_guard(b, named)
+        }
+        TargetPredicate::Not(inner) => predicate_has_version_guard(inner, named),
+        TargetPredicate::Named(name) => named
+            .iter()
+            .find(|t| t.name == *name)
+            .is_some_and(|t| predicate_has_version_guard(&t.predicate, named)),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_availability_diag(
+    avail: &Availability,
+    owner: &str,
+    active_ver: Option<&Version>,
+    prop_name: &str,
+    subject: &str,
+    line: usize,
+    col: usize,
+    line_text: String,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(floor) = active_ver else {
+        return;
+    };
+    if let Some(rem) = &avail.removed {
+        if floor >= rem {
+            let note = avail
+                .note
+                .as_deref()
+                .map(|n| format!(" ({})", n))
+                .unwrap_or_default();
+            diagnostics.push(Diagnostic {
+                code: "E0108",
+                prop_name: prop_name.to_string(),
+                line,
+                col,
+                line_text,
+                missing_on: vec![owner.to_string()],
+                supported_on: Vec::new(),
+                detail: Some(format!(
+                    "{} was removed in {} {} (target floor is {}){}",
+                    subject, owner, rem, floor, note
+                )),
+            });
+            return;
         }
     }
-    for (idx, line) in lines.iter().enumerate() {
-        if let Some(pos) = line.find(&needle_short) {
-            return (idx + 1, pos + 1, (*line).to_string());
+    if let Some(req) = &avail.since {
+        if floor < req {
+            diagnostics.push(Diagnostic {
+                code: "E0107",
+                prop_name: prop_name.to_string(),
+                line,
+                col,
+                line_text,
+                missing_on: vec![owner.to_string()],
+                supported_on: Vec::new(),
+                detail: Some(format!(
+                    "{} requires {} >= {}, but target floor is {} — bump your deployment target or guard with `when target {{ {} >= {} => ... }}`",
+                    subject, owner, req, floor, owner, req
+                )),
+            });
+            return;
+        }
+    }
+    if let Some(dep) = &avail.deprecated {
+        if floor >= dep {
+            let note = avail
+                .note
+                .as_deref()
+                .map(|n| format!(" — {}", n))
+                .unwrap_or_default();
+            diagnostics.push(Diagnostic {
+                code: "W0109",
+                prop_name: prop_name.to_string(),
+                line,
+                col,
+                line_text,
+                missing_on: vec![owner.to_string()],
+                supported_on: Vec::new(),
+                detail: Some(format!(
+                    "{} was deprecated in {} {}{}",
+                    subject, owner, dep, note
+                )),
+            });
+        }
+    }
+}
+
+fn find_tag_location(lines: &[&str], full: &str, short: &str) -> (usize, usize, String) {
+    let needle_dot = format!("<{}", full.replace("::", "."));
+    let needle_full = format!("<{}", full);
+    let needle_short = format!("<{}", short);
+    for needle in [&needle_dot, &needle_full, &needle_short] {
+        for (idx, line) in lines.iter().enumerate() {
+            if let Some(pos) = line.find(needle.as_str()) {
+                return (idx + 1, pos + 1, (*line).to_string());
+            }
         }
     }
     (1, 1, lines.first().copied().unwrap_or("").to_string())
@@ -1593,6 +2253,16 @@ fn resolve_ports(names: &[String]) -> Result<Vec<PortCapabilities>, String> {
     Ok(out)
 }
 
+fn parse_target_spec(raw: &str) -> Result<(String, Option<Version>), String> {
+    if let Some((name, ver_str)) = raw.split_once(">=").or_else(|| raw.split_once('@')) {
+        let v = Version::parse(ver_str.trim())
+            .ok_or_else(|| format!("invalid target version in '{}'", raw))?;
+        Ok((name.trim().to_string(), Some(v)))
+    } else {
+        Ok((raw.trim().to_string(), None))
+    }
+}
+
 fn resolve_ports_with_config(
     names: &[String],
     bundle: Option<&Bundle>,
@@ -1600,45 +2270,82 @@ fn resolve_ports_with_config(
     cfg: Option<&ProjectConfig>,
 ) -> Result<Vec<PortCapabilities>, String> {
     let mut out = Vec::new();
-    for n in names {
-        if let Some(c) = cfg {
+    for raw_spec in names {
+        let (n, cli_ver) = parse_target_spec(raw_spec)?;
+        let n = n.as_str();
+        let mut caps = if let Some(c) = cfg {
             if let Some(composed) = c.resolve_composed(n)? {
-                out.push(composed);
-                continue;
+                composed
+            } else {
+                resolve_single_port(n, bundle, extra_ports)?
             }
-        }
-        let mut caps = extra_ports
-            .iter()
-            .find(|p| !p.is_pack() && p.name.eq_ignore_ascii_case(n))
-            .map(PortCapabilities::from_port_def)
-            .or_else(|| {
-                bundle
-                    .and_then(|b| b.ports.iter().find(|p| !p.is_pack() && p.name.eq_ignore_ascii_case(n)))
-                    .map(PortCapabilities::from_port_def)
-            })
-            .or_else(|| builtin_port(n))
-            .ok_or_else(|| {
-                format!(
-                    "unknown target port '{}' (pass `--port-manifest`, add it to `yuai.toml`, declare `port {} {{ ... }}`, or use built-in: web, ios, macos, tui)",
-                    n, n
-                )
-            })?;
+        } else {
+            resolve_single_port(n, bundle, extra_ports)?
+        };
 
-        // Auto-attach any explicitly supplied or inline-declared packs compatible with this target
-        let mut seen_packs: BTreeSet<String> = BTreeSet::new();
-        let target_name = caps.name.clone();
-        for pk in extra_ports
-            .iter()
-            .chain(bundle.map(|b| b.ports.as_slice()).unwrap_or(&[]).iter())
-            .filter(|p| p.is_pack() && p.is_compatible_with(&target_name))
-        {
-            if seen_packs.insert(pk.name.to_ascii_lowercase()) {
-                caps.attach_pack(pk)?;
+        // Apply version precedence: CLI override > yuai.toml / auto-detected native build file > manifest default.
+        if let Some(v) = cli_ver {
+            caps.sample_target.version = Some(v.to_string());
+            caps.active_version = Some(v);
+        } else if let Some(c) = cfg {
+            if let Some(v) = c
+                .target_versions
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&caps.name) || k.eq_ignore_ascii_case(n))
+                .map(|(_, v)| v.clone())
+            {
+                caps.sample_target.version = Some(v.to_string());
+                caps.active_version = Some(v);
+            }
+            for (pk, pv) in &c.pack_versions {
+                if caps.provides_pack(pk) {
+                    caps.sample_target
+                        .pack_versions
+                        .insert(pk.clone(), pv.to_string());
+                    caps.active_pack_versions.insert(pk.clone(), pv.clone());
+                }
             }
         }
         out.push(caps);
     }
     Ok(out)
+}
+
+fn resolve_single_port(
+    n: &str,
+    bundle: Option<&Bundle>,
+    extra_ports: &[PortDef],
+) -> Result<PortCapabilities, String> {
+    let mut caps = extra_ports
+        .iter()
+        .find(|p| !p.is_pack() && p.name.eq_ignore_ascii_case(n))
+        .map(PortCapabilities::from_port_def)
+        .or_else(|| {
+            bundle
+                .and_then(|b| b.ports.iter().find(|p| !p.is_pack() && p.name.eq_ignore_ascii_case(n)))
+                .map(PortCapabilities::from_port_def)
+        })
+        .or_else(|| builtin_port(n))
+        .ok_or_else(|| {
+            format!(
+                "unknown target port '{}' (pass `--port-manifest`, add it to `yuai.toml`, declare `port {} {{ ... }}`, or use built-in: web, ios, macos, tui)",
+                n, n
+            )
+        })?;
+
+    // Auto-attach any explicitly supplied or inline-declared packs compatible with this target
+    let mut seen_packs: BTreeSet<String> = BTreeSet::new();
+    let target_name = caps.name.clone();
+    for pk in extra_ports
+        .iter()
+        .chain(bundle.map(|b| b.ports.as_slice()).unwrap_or(&[]).iter())
+        .filter(|p| p.is_pack() && p.is_compatible_with(&target_name))
+    {
+        if seen_packs.insert(pk.name.to_ascii_lowercase()) {
+            caps.attach_pack(pk)?;
+        }
+    }
+    Ok(caps)
 }
 
 fn target_matches_port_pred(target: &Target, pred: &TargetPredicate, named: &[TargetDef]) -> bool {
@@ -1654,7 +2361,7 @@ fn target_matches_port_pred(target: &Target, pred: &TargetPredicate, named: &[Ta
             .iter()
             .find(|t| t.name == *name)
             .map(|t| target_matches_port_pred(target, &t.predicate, named))
-            .unwrap_or(true),
+            .unwrap_or_else(|| target.port.eq_ignore_ascii_case(name)),
         TargetPredicate::And(a, b) => {
             target_matches_port_pred(target, a, named) && target_matches_port_pred(target, b, named)
         }

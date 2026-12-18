@@ -203,6 +203,10 @@ pub(crate) fn lower_web_media(pred: &TargetPredicate, named: &[TargetDef], ports
             WebMedia::Media(format!("(max-width: {}px)", w.saturating_sub(1)))
         }
         TargetPredicate::WidthGte(w) => WebMedia::Media(format!("(min-width: {}px)", w)),
+        TargetPredicate::VersionGte(_)
+        | TargetPredicate::VersionLt(_)
+        | TargetPredicate::PackVersionGte(_, _)
+        | TargetPredicate::PackVersionLt(_, _) => WebMedia::Always,
         TargetPredicate::Named(name) => named
             .iter()
             .find(|t| t.name == *name)

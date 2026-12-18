@@ -387,6 +387,154 @@ mod opt_value_json_friendly {
     }
 }
 
+/// Numeric dot-separated target/pack version (e.g. `17.0`, `4.10`, `34`, `1.2.3`).
+/// Compares numerically per segment with trailing zeros normalized (`17 == 17.0`, `4.9 < 4.10`).
+#[derive(Debug, Clone)]
+pub struct Version {
+    pub segments: Vec<u32>,
+}
+
+impl Version {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut segments = Vec::new();
+        for part in trimmed.split('.') {
+            if part.is_empty() {
+                return None;
+            }
+            segments.push(part.parse::<u32>().ok()?);
+        }
+        if segments.is_empty() {
+            None
+        } else {
+            Some(Self { segments })
+        }
+    }
+
+    fn normalized(&self) -> &[u32] {
+        let mut end = self.segments.len();
+        while end > 1 && self.segments[end - 1] == 0 {
+            end -= 1;
+        }
+        &self.segments[..end]
+    }
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, seg) in self.segments.iter().enumerate() {
+            if i > 0 {
+                write!(f, ".")?;
+            }
+            write!(f, "{}", seg)?;
+        }
+        Ok(())
+    }
+}
+
+impl PartialEq for Version {
+    fn eq(&self, other: &Self) -> bool {
+        self.normalized() == other.normalized()
+    }
+}
+
+impl Eq for Version {}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let a = self.normalized();
+        let b = other.normalized();
+        let len = a.len().max(b.len());
+        for i in 0..len {
+            let av = a.get(i).copied().unwrap_or(0);
+            let bv = b.get(i).copied().unwrap_or(0);
+            match av.cmp(&bv) {
+                std::cmp::Ordering::Equal => continue,
+                ord => return ord,
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+}
+
+impl Serialize for Version {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for Version {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        Version::parse(&raw)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid version '{}'", raw)))
+    }
+}
+
+/// Version availability window for a target/pack component, property, event, style, or enum variant.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Availability {
+    /// Inclusive minimum version where this item was introduced.
+    #[serde(default)]
+    pub since: Option<Version>,
+    /// Inclusive version from which this item is deprecated (warning).
+    #[serde(default)]
+    pub deprecated: Option<Version>,
+    /// Exclusive upper bound: hard error at `version >= removed`.
+    #[serde(default)]
+    pub removed: Option<Version>,
+    /// Optional deprecation/migration note.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl Availability {
+    pub fn is_unbounded(&self) -> bool {
+        self.since.is_none()
+            && self.deprecated.is_none()
+            && self.removed.is_none()
+            && self.note.is_none()
+    }
+
+    /// Combine two availability constraints (e.g. inherited group + specific property).
+    pub fn intersect(&self, other: &Availability) -> Availability {
+        let since = match (&self.since, &other.since) {
+            (Some(a), Some(b)) => Some(if a >= b { a.clone() } else { b.clone() }),
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        };
+        let deprecated = match (&self.deprecated, &other.deprecated) {
+            (Some(a), Some(b)) => Some(if a <= b { a.clone() } else { b.clone() }),
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        };
+        let removed = match (&self.removed, &other.removed) {
+            (Some(a), Some(b)) => Some(if a <= b { a.clone() } else { b.clone() }),
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        };
+        let note = other.note.clone().or_else(|| self.note.clone());
+        Availability {
+            since,
+            deprecated,
+            removed,
+            note,
+        }
+    }
+}
+
 /// Typed property schema for a target-provided component inside `.port.json` or inline `port`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PortComponentProp {
@@ -399,6 +547,8 @@ pub struct PortComponentProp {
     pub default: Option<Value>,
     #[serde(default)]
     pub doc: Option<String>,
+    #[serde(default)]
+    pub availability: Availability,
 }
 
 /// Typed event schema for a target-provided component.
@@ -409,6 +559,8 @@ pub struct PortComponentEvent {
     pub params: Vec<ParamDef>,
     #[serde(default)]
     pub doc: Option<String>,
+    #[serde(default)]
+    pub availability: Availability,
 }
 
 /// Slot contract for a target-provided component (`default` children + named `<Slot name="..." />`).
@@ -857,6 +1009,12 @@ pub struct PortComponentDef {
     /// Style properties explicitly omitted from inherited `style_groups`.
     #[serde(default)]
     pub omit_styles: Vec<String>,
+    /// Component-level version availability (`@available(since: ..., deprecated: ..., removed: ...)`).
+    #[serde(default)]
+    pub availability: Availability,
+    /// Per-style-property version availability declared directly on this component.
+    #[serde(default)]
+    pub style_availability: BTreeMap<String, Availability>,
 }
 
 fn default_any_ty() -> String {
@@ -908,6 +1066,9 @@ pub struct PortDef {
     pub compatible_targets: Vec<String>,
     #[serde(default = "default_port_form")]
     pub form: String,
+    /// Default deployment floor version when no project/build-file version is detected (e.g. `17.0`, `4.10`, `26`).
+    #[serde(default)]
+    pub default_version: Option<Version>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     /// Yuai semantic protocols implemented by this target (e.g. `"a11y"`, `"tooltip"`, `"focus"`, `"shortcuts"`).
@@ -925,6 +1086,15 @@ pub struct PortDef {
     /// Reusable named style property groups (`style_group box_model { padding: Length; ... }`).
     #[serde(default)]
     pub style_groups: BTreeMap<String, BTreeMap<String, StyleValueSchema>>,
+    /// Version availability for entire style groups (`@available(...) style_group ...`).
+    #[serde(default)]
+    pub style_group_availability: BTreeMap<String, Availability>,
+    /// Version availability for individual style properties inside `style_groups` (keyed by style property name or `group::prop`).
+    #[serde(default)]
+    pub style_availability: BTreeMap<String, Availability>,
+    /// Version availability for individual `style_type` or `enum` variants (keyed by `TypeName::variant`).
+    #[serde(default)]
+    pub variant_availability: BTreeMap<String, Availability>,
     #[serde(default)]
     pub primitives: BTreeSet<String>,
     #[serde(default)]
@@ -1096,6 +1266,14 @@ pub enum TargetPredicate {
     Supports(String),
     WidthLt(u32),
     WidthGte(u32),
+    /// Matches when the active target's reported/effective version is `>= v`.
+    VersionGte(Version),
+    /// Matches when the active target's reported/effective version is `< v`.
+    VersionLt(Version),
+    /// Matches when the named pack's reported/effective version is `>= v`.
+    PackVersionGte(String, Version),
+    /// Matches when the named pack's reported/effective version is `< v`.
+    PackVersionLt(String, Version),
     Named(String),
     Not(Box<TargetPredicate>),
     And(Box<TargetPredicate>, Box<TargetPredicate>),

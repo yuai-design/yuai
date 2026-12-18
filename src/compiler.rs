@@ -2445,6 +2445,88 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_version_literal(&mut self) -> Result<Version, CompileError> {
+        self.skip_ws();
+        let raw = if self.peek() == Some('"') {
+            self.parse_raw_string()?
+        } else {
+            let start = self.pos;
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() || c == '.' {
+                    self.pos += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            self.src[start..self.pos].to_string()
+        };
+        Version::parse(&raw)
+            .ok_or_else(|| self.err_val(format!("invalid version literal '{}'", raw)))
+    }
+
+    fn err_val(&self, message: impl Into<String>) -> CompileError {
+        let mut line = 1;
+        let mut col = 1;
+        for ch in self.src[..self.pos.min(self.src.len())].chars() {
+            if ch == '\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        CompileError {
+            message: message.into(),
+            line,
+            col,
+        }
+    }
+
+    fn parse_optional_availability(&mut self) -> Result<Availability, CompileError> {
+        self.skip_ws();
+        if !self.consume_str("@available") {
+            return Ok(Availability::default());
+        }
+        self.expect_str("(")?;
+        let mut avail = Availability::default();
+        loop {
+            self.skip_ws();
+            if self.consume_str(")") {
+                break;
+            }
+            // Shorthand: `@available(17.0)` == `@available(since: 17.0)`
+            if self.peek().is_some_and(|c| c.is_ascii_digit() || c == '"') {
+                avail.since = Some(self.parse_version_literal()?);
+                let _ = self.consume_str(",");
+                continue;
+            }
+            let key = self.parse_ident()?;
+            self.expect_str(":")?;
+            match key.as_str() {
+                "since" | "min" | "min_version" => {
+                    avail.since = Some(self.parse_version_literal()?);
+                }
+                "deprecated" => {
+                    avail.deprecated = Some(self.parse_version_literal()?);
+                }
+                "removed" | "max" | "max_version" => {
+                    avail.removed = Some(self.parse_version_literal()?);
+                }
+                "note" | "message" => {
+                    avail.note = Some(self.parse_raw_string()?);
+                }
+                other => {
+                    return self.err(format!(
+                        "unknown @available field '{}' (expected since, deprecated, removed, or note)",
+                        other
+                    ));
+                }
+            }
+            let _ = self.consume_str(",");
+        }
+        Ok(avail)
+    }
+
     fn parse_port_def(&mut self, is_pack: bool) -> Result<PortDef, CompileError> {
         let name = self.parse_ident()?;
         let mut for_target = None;
@@ -2481,11 +2563,17 @@ impl<'a> Parser<'a> {
             if self.consume_str("}") {
                 break;
             }
+            let avail = self.parse_optional_availability()?;
             let kw = self.parse_ident()?;
             match kw.as_str() {
                 "form" => {
                     self.expect_str(":")?;
                     port.form = self.parse_ident()?;
+                    let _ = self.consume_str(";");
+                }
+                "default_version" => {
+                    self.expect_str(":")?;
+                    port.default_version = Some(self.parse_version_literal()?);
                     let _ = self.consume_str(";");
                 }
                 "capabilities" => {
@@ -2532,6 +2620,7 @@ impl<'a> Parser<'a> {
                                 required: decl.default.is_none(),
                                 default: default_val,
                                 doc: None,
+                                availability: avail,
                             });
                         }
                         "event" => {
@@ -2540,6 +2629,7 @@ impl<'a> Parser<'a> {
                                 name: ev.name,
                                 params: ev.params,
                                 doc: None,
+                                availability: avail,
                             });
                         }
                         other => {
@@ -2559,6 +2649,10 @@ impl<'a> Parser<'a> {
                 }
                 "style_group" => {
                     let gname = self.parse_ident()?;
+                    if !avail.is_unbounded() {
+                        port.style_group_availability
+                            .insert(gname.clone(), avail.clone());
+                    }
                     self.expect_str("{")?;
                     let mut group = std::collections::BTreeMap::new();
                     loop {
@@ -2566,11 +2660,19 @@ impl<'a> Parser<'a> {
                         if self.consume_str("}") {
                             break;
                         }
+                        let prop_avail = self.parse_optional_availability()?;
                         let prop = self.parse_ident()?;
                         self.expect_str(":")?;
                         let schema = self.parse_style_value_schema()?;
                         let _ = self.consume_str(";");
                         let _ = self.consume_str(",");
+                        if !prop_avail.is_unbounded() {
+                            port.style_availability
+                                .insert(format!("{}::{}", gname, prop), prop_avail.clone());
+                            port.style_availability
+                                .entry(prop.clone())
+                                .or_insert(prop_avail);
+                        }
                         group.insert(prop, schema);
                     }
                     port.style_groups.insert(gname, group);
@@ -2579,7 +2681,10 @@ impl<'a> Parser<'a> {
                     let group = self.parse_ident()?;
                     match group.as_str() {
                         "component" => {
-                            let comp = self.parse_port_component_def()?;
+                            let mut comp = self.parse_port_component_def()?;
+                            if !avail.is_unbounded() {
+                                comp.availability = avail.intersect(&comp.availability);
+                            }
                             port.widgets.insert(comp.name.clone());
                             port.components.push(comp);
                         }
@@ -2778,12 +2883,14 @@ impl<'a> Parser<'a> {
         let mut doc = None;
         let mut style_groups = Vec::new();
         let mut styles = std::collections::BTreeMap::new();
+        let mut style_availability = std::collections::BTreeMap::new();
         let mut omit_styles = Vec::new();
         loop {
             self.skip_ws();
             if self.consume_str("}") {
                 break;
             }
+            let item_avail = self.parse_optional_availability()?;
             let kw = self.parse_ident()?;
             match kw.as_str() {
                 "doc" => {
@@ -2809,6 +2916,9 @@ impl<'a> Parser<'a> {
                     self.expect_str(":")?;
                     let schema = self.parse_style_value_schema()?;
                     let _ = self.consume_str(";");
+                    if !item_avail.is_unbounded() {
+                        style_availability.insert(pname.clone(), item_avail);
+                    }
                     styles.insert(pname, schema);
                 }
                 "omit_styles" => {
@@ -2839,6 +2949,7 @@ impl<'a> Parser<'a> {
                         required: decl.default.is_none(),
                         default: default_val,
                         doc: None,
+                        availability: item_avail,
                     });
                 }
                 "event" => {
@@ -2847,6 +2958,7 @@ impl<'a> Parser<'a> {
                         name: ev.name,
                         params: ev.params,
                         doc: None,
+                        availability: item_avail,
                     });
                 }
                 "slot" => {
@@ -2881,6 +2993,8 @@ impl<'a> Parser<'a> {
             style_groups,
             styles,
             omit_styles,
+            availability: Availability::default(),
+            style_availability,
         })
     }
 
@@ -3046,8 +3160,19 @@ impl<'a> Parser<'a> {
                         self.err("expected '<', '<=', '>', or '>=' after 'Target.width'")
                     }
                 }
+                "version" => {
+                    if self.consume_str(">=") {
+                        let v = self.parse_version_literal()?;
+                        Ok(TargetPredicate::VersionGte(v))
+                    } else if self.consume_str("<") {
+                        let v = self.parse_version_literal()?;
+                        Ok(TargetPredicate::VersionLt(v))
+                    } else {
+                        self.err("expected '>=' or '<' after 'Target.version'")
+                    }
+                }
                 other => self.err(format!(
-                    "unknown Target predicate field '{}' (expected port, pack, form, scheme, width, or supports(...))",
+                    "unknown Target predicate field '{}' (expected port, pack, form, scheme, width, version, or supports(...))",
                     other
                 )),
             };
@@ -3056,14 +3181,44 @@ impl<'a> Parser<'a> {
             "port" => {
                 self.expect_str("(")?;
                 let v = self.parse_ident()?;
+                let pred = if self.consume_str(">=") {
+                    let ver = self.parse_version_literal()?;
+                    TargetPredicate::And(
+                        Box::new(TargetPredicate::Port(v)),
+                        Box::new(TargetPredicate::VersionGte(ver)),
+                    )
+                } else if self.consume_str("<") {
+                    let ver = self.parse_version_literal()?;
+                    TargetPredicate::And(
+                        Box::new(TargetPredicate::Port(v)),
+                        Box::new(TargetPredicate::VersionLt(ver)),
+                    )
+                } else {
+                    TargetPredicate::Port(v)
+                };
                 self.expect_str(")")?;
-                Ok(TargetPredicate::Port(v))
+                Ok(pred)
             }
             "pack" => {
                 self.expect_str("(")?;
                 let v = self.parse_ident()?;
+                let pred = if self.consume_str(">=") {
+                    let ver = self.parse_version_literal()?;
+                    TargetPredicate::And(
+                        Box::new(TargetPredicate::Pack(v.clone())),
+                        Box::new(TargetPredicate::PackVersionGte(v, ver)),
+                    )
+                } else if self.consume_str("<") {
+                    let ver = self.parse_version_literal()?;
+                    TargetPredicate::And(
+                        Box::new(TargetPredicate::Pack(v.clone())),
+                        Box::new(TargetPredicate::PackVersionLt(v, ver)),
+                    )
+                } else {
+                    TargetPredicate::Pack(v)
+                };
                 self.expect_str(")")?;
-                Ok(TargetPredicate::Pack(v))
+                Ok(pred)
             }
             "form" => {
                 self.expect_str("(")?;
@@ -3094,7 +3249,34 @@ impl<'a> Parser<'a> {
                     self.err("expected '<' or '>=' after 'width'")
                 }
             }
-            other => Ok(TargetPredicate::Named(other.to_string())),
+            "version" => {
+                if self.consume_str(">=") {
+                    let v = self.parse_version_literal()?;
+                    Ok(TargetPredicate::VersionGte(v))
+                } else if self.consume_str("<") {
+                    let v = self.parse_version_literal()?;
+                    Ok(TargetPredicate::VersionLt(v))
+                } else {
+                    self.err("expected '>=' or '<' after 'version'")
+                }
+            }
+            other => {
+                if self.consume_str(">=") {
+                    let v = self.parse_version_literal()?;
+                    Ok(TargetPredicate::And(
+                        Box::new(TargetPredicate::Port(other.to_string())),
+                        Box::new(TargetPredicate::VersionGte(v)),
+                    ))
+                } else if self.consume_str("<") {
+                    let v = self.parse_version_literal()?;
+                    Ok(TargetPredicate::And(
+                        Box::new(TargetPredicate::Port(other.to_string())),
+                        Box::new(TargetPredicate::VersionLt(v)),
+                    ))
+                } else {
+                    Ok(TargetPredicate::Named(other.to_string()))
+                }
+            }
         }
     }
 
@@ -5028,12 +5210,12 @@ impl<'a> Parser<'a> {
                     self.expect_str(")")?;
                     chunk.ops.push(Op::TargetSupports);
                     parsed_special = true;
-                } else if matches!(member.as_str(), "port" | "form" | "scheme" | "width") {
+                } else if matches!(member.as_str(), "port" | "form" | "scheme" | "width" | "version") {
                     chunk.ops.push(Op::LoadTargetField(member));
                     parsed_special = true;
                 } else {
                     return self.err(format!(
-                        "unknown Target property '{}' (expected port, form, scheme, width, or supports(...))",
+                        "unknown Target property '{}' (expected port, form, scheme, width, version, or supports(...))",
                         member
                     ));
                 }

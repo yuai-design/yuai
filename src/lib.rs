@@ -562,6 +562,8 @@ component Main {
             width: 1440,
             capabilities: vec!["hover".into(), "gpu_canvas".into()],
             packs: Vec::new(),
+            version: None,
+            pack_versions: BTreeMap::new(),
         };
         let (mut vm, batch) = Vm::init_with_target(bundle.clone(), Route::default(), garnet_target);
         let did = match &batch.demands[0] {
@@ -602,6 +604,8 @@ component Main {
             width: 80,
             capabilities: vec!["keyboard".into()],
             packs: Vec::new(),
+            version: None,
+            pack_versions: BTreeMap::new(),
         };
         let (mut vm_tui, _) = Vm::init_with_target(bundle, Route::default(), tui_target);
         vm_tui.dispatch(InputEvent::DataResult {
@@ -1912,6 +1916,8 @@ component Main {
             width: 1280,
             capabilities: vec!["hover".into()],
             packs: Vec::new(),
+            version: None,
+            pack_versions: BTreeMap::new(),
         };
         let (mut vm, _) = Vm::init_with_target(bundle.clone(), Route::default(), gtk4_target);
         let html_gtk = html::render_nodes_html(&vm.rendered);
@@ -1938,6 +1944,8 @@ component Main {
             width: 412,
             capabilities: vec!["touch".into()],
             packs: Vec::new(),
+            version: None,
+            pack_versions: BTreeMap::new(),
         };
         let (mut vm_a, _) = Vm::init_with_target(bundle, Route::default(), android_target);
         let html_a = html::render_nodes_html(&vm_a.rendered);
@@ -2390,6 +2398,8 @@ component Main {
             width: 1280,
             capabilities: vec!["hover".into()],
             packs: vec!["adwaita".into()],
+            version: None,
+            pack_versions: BTreeMap::new(),
         };
         let (vm_gtk, _) = Vm::init_with_target(merged_bundle, Route::default(), gtk_with_adw);
         let html_g = html::render_nodes_html(&vm_gtk.rendered);
@@ -2838,6 +2848,187 @@ component Main {
             "unexpected error: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn target_version_availability_component_prop_event_style_and_flow_narrowing() {
+        let port_src = r#"
+port ios {
+  form: mobile
+  default_version: 16.0
+  style_group surface {
+    padding: any;
+    @available(since: 17.0)
+    container-relative-shape: any;
+  }
+  @available(since: 17.0)
+  provides component ContentUnavailableView {
+    styles: [surface]
+    property title: String = ""
+  }
+  @available(since: 13.0, deprecated: 16.0, removed: 18.0, note: "Use NavigationStack")
+  provides component NavigationView {
+    styles: [surface]
+  }
+  provides component ScrollView {
+    styles: [surface]
+    @available(since: 17.0)
+    property scrollTargetBehavior: String = "automatic"
+    @available(since: 18.0)
+    event scrollGeometryChange()
+  }
+}
+"#;
+        let port_bundle = compile(port_src).expect("compile versioned port");
+        let extra_ports = port_bundle.ports;
+
+        // 1. Unguarded iOS 17 component, prop, event, style on default floor (16.0) -> E0107
+        let unguarded = r#"
+use generic.Text
+component Main {
+  style card {
+    padding: 8px;
+    container-relative-shape: true;
+  }
+  render {
+    <ios.ContentUnavailableView title="Empty" />
+    <ios.ScrollView::card scrollTargetBehavior="paging" onScrollGeometryChange={}>
+      <Text>"hi"</Text>
+    </ios.ScrollView>
+    <ios.NavigationView />
+  }
+}
+"#;
+        let diags = ports::check_source_with_ports(unguarded, &["ios".into()], &extra_ports)
+            .expect("check unguarded");
+        assert!(
+            diags.iter().any(|d| d.code == "E0107" && d.prop_name == "ios::ContentUnavailableView"),
+            "expected E0107 for ContentUnavailableView, got {:?}",
+            diags
+        );
+        assert!(
+            diags.iter().any(|d| d.code == "E0107" && d.prop_name == "scrollTargetBehavior"),
+            "expected E0107 for scrollTargetBehavior, got {:?}",
+            diags
+        );
+        assert!(
+            diags.iter().any(|d| d.code == "E0107" && d.prop_name.eq_ignore_ascii_case("scrollGeometryChange")),
+            "expected E0107 for scrollGeometryChange, got {:?}",
+            diags
+        );
+        assert!(
+            diags.iter().any(|d| d.code == "E0107" && d.prop_name == "container-relative-shape"),
+            "expected E0107 for container-relative-shape, got {:?}",
+            diags
+        );
+        assert!(
+            diags.iter().any(|d| d.code == "W0109" && d.prop_name == "ios::NavigationView"),
+            "expected W0109 deprecation for NavigationView at 16.0, got {:?}",
+            diags
+        );
+
+        // 2. Bumping floor to ios>=18.0 makes iOS 17/18 APIs directly usable with zero guards,
+        //    while NavigationView (removed: 18.0) becomes a hard E0108 error!
+        let diags_18 = ports::check_source_with_ports(unguarded, &["ios>=18.0".into()], &extra_ports)
+            .expect("check ios>=18.0");
+        assert!(
+            !diags_18.iter().any(|d| d.code == "E0107"),
+            "expected 0 E0107 at ios>=18.0, got {:?}",
+            diags_18
+        );
+        assert!(
+            diags_18.iter().any(|d| d.code == "E0108" && d.prop_name == "ios::NavigationView"),
+            "expected E0108 removed error for NavigationView at ios>=18.0, got {:?}",
+            diags_18
+        );
+
+        // 3. Flow-sensitive `when target { ios >= 17.0 => ...; ios => ... }` passes cleanly at 16.0
+        //    AND evaluates dynamically at runtime based on `Target.version`!
+        let guarded = r#"
+use generic.Text
+component Main {
+  style card {
+    padding: 8px;
+    when target {
+      ios >= 17.0 => { container-relative-shape: true; }
+    }
+  }
+  render {
+    {when target {
+      ios >= 17.0 => <ios.ContentUnavailableView::card title="New #{Target.version}" />
+      ios => <Text>"Fallback #{Target.version}"</Text>
+    }}
+  }
+}
+"#;
+        let diags_ok = ports::check_source_with_ports(guarded, &["ios".into()], &extra_ports)
+            .expect("check guarded");
+        assert!(diags_ok.is_empty(), "expected 0 diags, got {:?}", diags_ok);
+
+        let bundle = compile_with_ports(guarded, &extra_ports).expect("compile guarded");
+        let mut t16 = Target::ios();
+        t16.version = Some("16.4".into());
+        let (vm16, _) = Vm::init_with_target(
+            bundle.clone(),
+            Route { path: "/".into(), params: BTreeMap::new() },
+            t16,
+        );
+        let h16 = html::render_nodes_html(&vm16.rendered);
+        assert!(h16.contains("Fallback 16.4"), "expected fallback on 16.4, got: {h16}");
+
+        let mut t17 = Target::ios();
+        t17.version = Some("17.4".into());
+        let (vm17, _) = Vm::init_with_target(
+            bundle,
+            Route { path: "/".into(), params: BTreeMap::new() },
+            t17,
+        );
+        let h17 = html::render_nodes_html(&vm17.rendered);
+        assert!(h17.contains("New 17.4"), "expected iOS 17 view on 17.4, got: {h17}");
+    }
+
+    #[test]
+    fn native_build_file_version_autodetection() {
+        let dir = std::env::temp_dir().join(format!(
+            "yuai_ver_detect_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ios")).unwrap();
+        std::fs::create_dir_all(dir.join("android")).unwrap();
+        std::fs::create_dir_all(dir.join("gtk")).unwrap();
+        std::fs::create_dir_all(dir.join("win")).unwrap();
+        std::fs::write(
+            dir.join("ios/Package.swift"),
+            "let package = Package(platforms: [.iOS(.v17), .macOS(.v14)])",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("android/build.gradle.kts"),
+            "android { defaultConfig { minSdk = 26 } }",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("gtk/Cargo.toml"),
+            "[dependencies]\ngtk4 = { version = \"0.9\", features = [\"v4_10\"] }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("win/App.csproj"),
+            "<Project><PropertyGroup><TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion></PropertyGroup></Project>",
+        )
+        .unwrap();
+
+        let detected = ports::detect_target_versions(&dir);
+        assert_eq!(detected.get("ios").map(|v| v.to_string()).as_deref(), Some("17"));
+        assert_eq!(detected.get("macos").map(|v| v.to_string()).as_deref(), Some("14"));
+        assert_eq!(detected.get("android").map(|v| v.to_string()).as_deref(), Some("26"));
+        assert_eq!(detected.get("gtk4").map(|v| v.to_string()).as_deref(), Some("4.10"));
+        assert_eq!(
+            detected.get("winui").map(|v| v.to_string()).as_deref(),
+            Some("10.0.19041.0")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn find_all_tag_ids(nodes: &[RenderedNode], target: &str) -> Vec<u32> {

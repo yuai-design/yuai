@@ -1,4 +1,4 @@
-use crate::ir::{TargetDef, TargetPredicate};
+use crate::ir::{TargetDef, TargetPredicate, Version};
 use crate::value::{CommandState, QueryState, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -15,6 +15,12 @@ pub struct Target {
     /// Active add-on library/UI framework packs attached to this target (e.g. `["adwaita"]`, `["shoelace", "chartjs"]`).
     #[serde(default)]
     pub packs: Vec<String>,
+    /// Host-reported target platform version (e.g. `"17.4"` for iOS, `"4.14"` for GTK4, `"34"` for Android).
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Host-reported versions for active packs (e.g. `{"adwaita": "1.5"}`).
+    #[serde(default)]
+    pub pack_versions: BTreeMap<String, String>,
 }
 
 impl Default for Target {
@@ -32,6 +38,8 @@ impl Target {
             width: 1280,
             capabilities: vec!["hover".into(), "pointer".into(), "rich_layout".into()],
             packs: Vec::new(),
+            version: None,
+            pack_versions: BTreeMap::new(),
         }
     }
 
@@ -43,6 +51,8 @@ impl Target {
             width: 80,
             capabilities: vec!["keyboard".into(), "text_only".into()],
             packs: Vec::new(),
+            version: None,
+            pack_versions: BTreeMap::new(),
         }
     }
 
@@ -54,6 +64,8 @@ impl Target {
             width: 393,
             capabilities: vec!["touch".into(), "safe_area".into(), "rich_layout".into()],
             packs: Vec::new(),
+            version: None,
+            pack_versions: BTreeMap::new(),
         }
     }
 
@@ -65,6 +77,8 @@ impl Target {
             width: 1200,
             capabilities: vec!["hover".into(), "pointer".into(), "rich_layout".into()],
             packs: Vec::new(),
+            version: None,
+            pack_versions: BTreeMap::new(),
         }
     }
 
@@ -81,11 +95,33 @@ impl Target {
                 .any(|c| c.eq_ignore_ascii_case(cap)),
             TargetPredicate::WidthLt(w) => self.width < *w,
             TargetPredicate::WidthGte(w) => self.width >= *w,
+            TargetPredicate::VersionGte(req) => self
+                .version
+                .as_deref()
+                .and_then(Version::parse)
+                .is_some_and(|v| v >= *req),
+            TargetPredicate::VersionLt(req) => self
+                .version
+                .as_deref()
+                .and_then(Version::parse)
+                .is_some_and(|v| v < *req),
+            TargetPredicate::PackVersionGte(pack, req) => self
+                .pack_versions
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(pack))
+                .and_then(|(_, v)| Version::parse(v))
+                .is_some_and(|v| v >= *req),
+            TargetPredicate::PackVersionLt(pack, req) => self
+                .pack_versions
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(pack))
+                .and_then(|(_, v)| Version::parse(v))
+                .is_some_and(|v| v < *req),
             TargetPredicate::Named(name) => named
                 .iter()
                 .find(|t| t.name == *name)
                 .map(|t| self.matches(&t.predicate, named))
-                .unwrap_or(false),
+                .unwrap_or_else(|| self.port.eq_ignore_ascii_case(name)),
             TargetPredicate::Not(inner) => !self.matches(inner, named),
             TargetPredicate::And(a, b) => self.matches(a, named) && self.matches(b, named),
             TargetPredicate::Or(a, b) => self.matches(a, named) || self.matches(b, named),

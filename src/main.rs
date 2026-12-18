@@ -254,10 +254,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 } else {
                     let path_str = input.display().to_string();
+                    let mut has_errors = false;
                     for d in &diags {
                         eprint!("{}", d.format_pretty(&path_str));
+                        if !d.is_warning() {
+                            has_errors = true;
+                        }
                     }
-                    std::process::exit(1);
+                    if has_errors {
+                        std::process::exit(1);
+                    }
                 }
             }
         }
