@@ -3,9 +3,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use yuai::codegen;
-use yuai::conformance;
 use yuai::dev;
-use yuai::highlight;
 use yuai::html;
 use yuai::lsp;
 use yuai::ports;
@@ -44,25 +42,6 @@ enum Commands {
         /// External `.port.json` manifest files (in addition to `yuai.toml` auto-discovery)
         #[arg(short = 'p', long = "port-manifest")]
         port_manifests: Vec<PathBuf>,
-    },
-    /// Export any `.yuai` file (app, module, `.port.yuai`, or `.pack.yuai`) or `.ybc` bundle to JSON
-    ToJson {
-        /// Path to `.yuai` source file or `.ybc` bundle
-        input: PathBuf,
-        /// Optional output file (defaults to stdout)
-        #[arg(short, long)]
-        out: Option<PathBuf>,
-        /// External port/pack manifest files (`.port.yuai`, `.pack.yuai`, `.port.json`)
-        #[arg(short = 'p', long = "port-manifest")]
-        port_manifests: Vec<PathBuf>,
-        /// Emit only the first `PortDef` object instead of the full `Bundle` JSON
-        #[arg(long)]
-        port_only: bool,
-    },
-    /// Inspect a compiled .ybc or .json bundle
-    Inspect {
-        /// Path to .ybc bundle
-        bundle: PathBuf,
     },
     /// Check a .yuai source or precompiled .ybc bundle against target port capabilities
     Check {
@@ -110,14 +89,6 @@ enum Commands {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
-    /// Tokenize a .yuai or shell snippet into syntax-highlighting JSON tokens
-    Tokenize {
-        /// Path to source file
-        input: PathBuf,
-        /// Language ("yuai" or "sh")
-        #[arg(short, long, default_value = "yuai")]
-        lang: String,
-    },
     /// Build a static, SEO-indexable HTML site + .ybc + .css + embedded .ysnap for client hydration
     BuildStatic {
         /// Path to entry .yuai source file
@@ -154,34 +125,6 @@ enum Commands {
         /// Port to listen on
         #[arg(short, long, default_value_t = 3000)]
         port: u16,
-    },
-    /// Audit manifest-to-driver conformance for a `.port.yuai`/`.pack.yuai`/`.port.json` and driver source(s)
-    Conformance {
-        /// Path to `.port.yuai`, `.pack.yuai`, `.port.json`, or `.pack.json` manifest
-        manifest: PathBuf,
-        /// One or more target driver source files to audit
-        #[arg(required = true)]
-        drivers: Vec<PathBuf>,
-        /// Emit machine-readable JSON instead of human-readable text
-        #[arg(long)]
-        json: bool,
-        /// Minimum component coverage percentage required (exits non-zero if below)
-        #[arg(long, default_value_t = 0.0)]
-        min_coverage: f64,
-        /// Exit non-zero if any anti-patterns are detected or coverage is below --min-coverage
-        #[arg(long)]
-        strict: bool,
-    },
-    /// Generate a typed manifest tag registry / driver scaffold from a `.port.yuai`/`.pack.yuai`/`.port.json`
-    GenDriver {
-        /// Path to `.port.yuai`, `.pack.yuai`, `.port.json`, or `.pack.json` manifest
-        manifest: PathBuf,
-        /// Target driver language (swift, kotlin, rust, csharp, js)
-        #[arg(short, long)]
-        lang: String,
-        /// Optional output file (defaults to stdout)
-        #[arg(short, long)]
-        out: Option<PathBuf>,
     },
     /// Run a local render pass on a .yuai or .ybc file with optional JSON data fixtures
     Render {
@@ -263,81 +206,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  bundle:   {} ({} bytes)", ybc_path.display(), bytes.len());
             println!("  css:      {} ({} bytes)", css_path.display(), css.len());
             println!("  manifest: {}", manifest_path.display());
-        }
-
-        Commands::ToJson {
-            input,
-            out,
-            port_manifests,
-            port_only,
-        } => {
-            let mut bundle = if input.extension().and_then(|s| s.to_str()) == Some("ybc") {
-                Bundle::from_bytes(&fs::read(&input)?)?
-            } else if input.extension().and_then(|s| s.to_str()) == Some("json") {
-                Bundle::from_json(&fs::read_to_string(&input)?)?
-            } else {
-                let extra_ports = ports::load_port_manifests(&port_manifests)?;
-                let raw = fs::read_to_string(&input)?;
-                // Prefer single-file compilation so sibling `.port.yuai`/`.pack.yuai` files
-                // in the same directory do not cross-contaminate each other's JSON output.
-                let mut b = match yuai::compile_with_ports(&raw, &extra_ports) {
-                    Ok(single) => single,
-                    Err(_) => compile_file_with_ports(&input, &extra_ports)?,
-                };
-                // Strip external reference ports passed via `-p` that were not declared by this file
-                if !extra_ports.is_empty() {
-                    let external_names: std::collections::BTreeSet<String> = extra_ports
-                        .iter()
-                        .map(|p| p.name.to_ascii_lowercase())
-                        .collect();
-                    let kept_ports: Vec<_> = b
-                        .ports
-                        .iter()
-                        .filter(|p| !external_names.contains(&p.name.to_ascii_lowercase()))
-                        .cloned()
-                        .collect();
-                    if !kept_ports.is_empty() {
-                        b.ports = kept_ports;
-                        b.widgets.retain(|w| {
-                            let owner = w
-                                .provider_pack
-                                .as_deref()
-                                .or(w.provider_port.as_deref());
-                            owner
-                                .map(|o| !external_names.contains(&o.to_ascii_lowercase()))
-                                .unwrap_or(true)
-                        });
-                    }
-                }
-                b
-            };
-            let _ = &mut bundle;
-            let json = if port_only {
-                let p = bundle
-                    .ports
-                    .first()
-                    .ok_or("no `port` or `pack` declaration found in input")?;
-                serde_json::to_string_pretty(p)?
-            } else {
-                bundle.to_json_pretty()?
-            };
-            if let Some(path) = out {
-                fs::write(&path, &json)?;
-                println!("Wrote JSON -> {} ({} bytes)", path.display(), json.len());
-            } else {
-                println!("{}", json);
-            }
-        }
-
-        Commands::Inspect { bundle: path } => {
-            let bundle = if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                Bundle::from_json(&fs::read_to_string(&path)?)?
-            } else {
-                let bytes = fs::read(&path)?;
-                Bundle::from_bytes(&bytes)?
-            };
-            println!("Bundle: {}", path.display());
-            println!("{}", serde_json::to_string_pretty(&bundle.manifest_json())?);
         }
 
         Commands::Check {
@@ -475,12 +343,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 print!("{}", generated);
             }
-        }
-
-        Commands::Tokenize { input, lang } => {
-            let src = fs::read_to_string(&input)?;
-            let tokens = highlight::tokenize(&src, &lang);
-            println!("{}", serde_json::to_string_pretty(&tokens)?);
         }
 
         Commands::BuildStatic {
@@ -674,80 +536,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Conformance {
-            manifest,
-            drivers,
-            json,
-            min_coverage,
-            strict,
-        } => {
-            let port_def = load_single_port(&manifest)?;
-            let mut loaded: Vec<(String, String)> = Vec::new();
-            for d in &drivers {
-                loaded.push((d.display().to_string(), fs::read_to_string(d)?));
-            }
-            let refs: Vec<(&str, &str)> = loaded
-                .iter()
-                .map(|(p, s)| (p.as_str(), s.as_str()))
-                .collect();
-            let report = conformance::check_conformance(&port_def, &refs);
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print!("{}", report.format_human());
-            }
-            let failed_anti = strict && !report.anti_patterns.is_empty();
-            let failed_cov = (strict || min_coverage > 0.0)
-                && report.component_coverage_pct + f64::EPSILON < min_coverage;
-            if failed_anti || failed_cov {
-                std::process::exit(1);
-            }
-        }
-        Commands::GenDriver {
-            manifest,
-            lang,
-            out,
-        } => {
-            let port_def = load_single_port(&manifest)?;
-            let driver_lang = conformance::DriverLang::parse(&lang)?;
-            let code = conformance::generate_driver_scaffold(&port_def, driver_lang);
-            if let Some(out_path) = out {
-                fs::write(&out_path, &code)?;
-                eprintln!(
-                    "Generated {} driver registry ({} components) -> {}",
-                    port_def.name,
-                    port_def.components.len(),
-                    out_path.display()
-                );
-            } else {
-                print!("{}", code);
-            }
-        }
     }
 
     Ok(())
-}
-
-fn load_single_port(path: &Path) -> Result<yuai::ir::PortDef, Box<dyn std::error::Error>> {
-    if path.extension().and_then(|s| s.to_str()) == Some("json") {
-        let raw = fs::read_to_string(path)?;
-        if let Ok(port) = serde_json::from_str::<yuai::ir::PortDef>(&raw) {
-            return Ok(port);
-        }
-        let bundle: Bundle = serde_json::from_str(&raw)?;
-        bundle
-            .ports
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!("no port/pack found in {}", path.display()).into())
-    } else {
-        let bundle = compile_file(path)?;
-        bundle
-            .ports
-            .into_iter()
-            .next()
-            .ok_or_else(|| format!("no port/pack found in {}", path.display()).into())
-    }
 }
 
 fn scaffold_project(

@@ -14,10 +14,16 @@ name = "yuai"
 path = "src/main.rs"
 required-features = ["cli"]
 
+[[bin]]
+name = "yuai-internal"
+path = "src/bin/yuai-internal.rs"
+required-features = ["internal-tools"]
+
 [features]
 default = ["cli", "compiler"]
 compiler = []
 cli = ["dep:clap", "compiler"]
+internal-tools = ["cli"]
 wasm = ["dep:wasm-bindgen"]
 wasm-compiler = ["wasm", "compiler"]
 
