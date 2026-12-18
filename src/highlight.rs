@@ -217,7 +217,10 @@ fn tokenize_yuai(src: &str) -> Vec<HighlightToken> {
             }
             let ident_start = j;
             while j < bytes.len()
-                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b':')
+                && (bytes[j].is_ascii_alphanumeric()
+                    || bytes[j] == b'_'
+                    || bytes[j] == b'.'
+                    || bytes[j] == b':')
             {
                 j += 1;
             }

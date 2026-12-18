@@ -1,3 +1,5 @@
+use std.*
+
 target compact = form(mobile) || width < 640
 
 schema Todo {

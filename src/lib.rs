@@ -64,21 +64,21 @@ component TodoList {
   }
 
   fun render {
-    <div>
-      <input value={filter} onInput={v => filter = v} placeholder="Filter..." />
+    <web.div>
+      <web.input value={filter} onInput={v => filter = v} placeholder="Filter..." />
       {when Todos.list(filter: filter) {
-        Pending => <p>"Loading..."</p>
-        Failed(err) => <p>"Error: #{err}"</p>
+        Pending => <web.p>"Loading..."</web.p>
+        Failed(err) => <web.p>"Error: #{err}"</web.p>
         Ready(todos) =>
-          <ul>
+          <web.ul>
             {for todo of todos key todo.id {
-              <li::item(todo.done) onClick={Todos.toggle(id: todo.id)}>
+              <web.li::item(todo.done) onClick={Todos.toggle(id: todo.id)}>
                 {todo.title}
-              </li>
+              </web.li>
             }}
-          </ul>
+          </web.ul>
       }}
-    </div>
+    </web.div>
   }
 }
 "#;
@@ -145,7 +145,7 @@ component TodoList {
         let mut restored = Vm::restore(reloaded_bundle, &snap_bytes).expect("restore");
 
         // 5. Find the <input> node id and dispatch an onInput event -> updates state & emits new demand!
-        let input_id = find_tag_id(&restored.rendered, "input").expect("input node");
+        let input_id = find_tag_id(&restored.rendered, "web::input").expect("input node");
         let input_out = restored.dispatch(InputEvent::UserEvent {
             node_id: input_id,
             event: "input".into(),
@@ -162,7 +162,7 @@ component TodoList {
 
         // 6. Click on first <li> from original snapshot -> emits Todos.toggle command!
         let mut restored2 = Vm::restore(bundle, &snap_bytes).expect("restore 2");
-        let li_id = find_tag_id(&restored2.rendered, "li").expect("li node");
+        let li_id = find_tag_id(&restored2.rendered, "web::li").expect("li node");
         let click_out = restored2.dispatch(InputEvent::UserEvent {
             node_id: li_id,
             event: "click".into(),
@@ -177,6 +177,7 @@ component TodoList {
     #[test]
     fn target_queries_in_styles_render_and_css_media() {
         let src = r#"
+use std.*
 target compact = form(mobile) || width < 640
 
 component Adaptive {
@@ -231,6 +232,7 @@ component Adaptive {
     #[test]
     fn requires_provides_check_and_auto_fix() {
         let web_only = r#"
+use std.*
 component Card {
   style box {
     padding: 1rem;
@@ -279,6 +281,7 @@ component Card {
     #[test]
     fn per_instance_state_children_slots_streams_invalidation_signing_and_codegen() {
         let src = r#"
+use std.*
 schema Todo {
   id: ID
   title: String
@@ -414,6 +417,7 @@ component App {
     #[test]
     fn typechecker_rejects_invalid_props_and_sources() {
         let bad = r#"
+use std.*
 component Child { property label : String; fun render { <Text>{label}</Text> } }
 component Main { fun render { <Child /> } }
 "#;
@@ -430,17 +434,20 @@ component Main { fun render { <Child /> } }
         // Two components in `components/` reference each other directly without `use`!
         std::fs::write(
             dir.join("components/Badge.yuai"),
-            r#"component Badge { fun render { <Text>"badge"</Text> } }"#,
+            r#"use std.*
+component Badge { fun render { <Text>"badge"</Text> } }"#,
         )
         .unwrap();
         std::fs::write(
             dir.join("components/Hero.yuai"),
-            r#"component Hero { fun render { <Column><Badge /><Text>"hero"</Text></Column> } }"#,
+            r#"use std.*
+component Hero { fun render { <Column><Badge /><Text>"hero"</Text></Column> } }"#,
         )
         .unwrap();
         std::fs::write(
             dir.join("components/Footer.yuai"),
-            r#"component Footer { fun render { <Text>"footer"</Text> } }"#,
+            r#"use std.*
+component Footer { fun render { <Text>"footer"</Text> } }"#,
         )
         .unwrap();
 
@@ -448,10 +455,12 @@ component Main { fun render { <Child /> } }
         std::fs::write(
             dir.join("Main.yuai"),
             r#"
+use std.*
 use components::{Hero}
 use extras::Tag
 
 module extras {
+  use std.*
   component Tag { fun render { <Text>"inline-mod"</Text> } }
 }
 
@@ -486,6 +495,7 @@ component Main {
     #[test]
     fn open_ports_widgets_binary_handles_and_semantic_normalization() {
         let src = r#"
+use std.*
 port garnet {
   form: desktop
   capabilities: [hover, gpu_canvas]
@@ -606,6 +616,7 @@ component Main {
     #[test]
     fn consumer_stream_combinators_window_collect_keyed_and_fold() {
         let src = r#"
+use std.*
 source Telemetry {
   stream metric(pid: Int) : Any
   stream fibers(pid: Int) : Any
@@ -688,6 +699,7 @@ component Main {
     #[test]
     fn language_expressiveness_commands_host_listeners_and_slots() {
         let src = r##"
+use std.*
 enum Severity { Info, Warn, Critical }
 
 fun formatKb(bytes: Int) : String {
@@ -847,6 +859,7 @@ component Main {
 
         // Pure helper enforcement: mutating state inside `fun` fails typecheck
         let impure = r##"
+use std.*
 component Bad {
   state x : Int = 0
   fun bump() : Int { x = 1; x }
@@ -859,6 +872,7 @@ component Bad {
     #[test]
     fn unified_signals_commands_loops_derived_and_streams() {
         let src = r##"
+use std.*
 source Runtime {
   stream cpu(pid: Int) : Float
   command gc(pid: Int) : Result(String, Any)
@@ -1037,6 +1051,7 @@ component Main {
 
         // Verify compile-time diagnostics for old global command observation and invalid signal mutation
         let old_global = r#"
+use std.*
 source Runtime { command gc(pid: Int) : Result(String, Any) }
 component Bad {
   fun render {
@@ -1048,6 +1063,7 @@ component Bad {
         assert!(err_global.message.contains("bind it to a signal"), "{}", err_global.message);
 
         let bad_mutate_derived = r#"
+use std.*
 component Bad {
   signal count = 0
   signal doubled => count * 2
@@ -1060,6 +1076,7 @@ component Bad {
         assert!(err_derived.message.contains("derived signal"), "{}", err_derived.message);
 
         let bad_eq_demand = r##"
+use std.*
 source S { query q() : Int }
 component Bad {
   signal x = S.q()
@@ -1073,6 +1090,7 @@ component Bad {
     #[test]
     fn ergonomics_boolean_attrs_control_flow_list_transforms_and_css_scoping() {
         let src = r##"
+use std.*
 enum Severity { Info, Warn, Critical }
 
 fun severityLabel(s: Severity) : String {
@@ -1173,6 +1191,7 @@ component Main {
     #[test]
     fn stores_themes_shared_styles_routes_and_signal_selective_rerender() {
         let src = r##"
+use std.*
 theme {
   accent: "#0ea5e9"
   surface: "#ffffff"
@@ -1310,6 +1329,7 @@ component Main {
     fn typecheck_schema_fields_exhaustiveness_contract_spec_v2_and_yuai_test_runner() {
         // 1. Schema field typo caught at compile time!
         let bad_field = r##"
+use std.*
 schema Task { id: ID, title: String }
 source Tasks { query list() : List(Task) }
 component Main {
@@ -1325,6 +1345,7 @@ component Main {
 
         // 2. Non-exhaustive enum `when` caught at compile time!
         let bad_enum = r#"
+use std.*
 enum Mode { Fast, Safe, Turbo }
 component Main {
   property mode : Mode = Fast
@@ -1341,6 +1362,7 @@ component Main {
 
         // 3. Custom port checking in `ports::check_source` + v2 ContractSpec + declarative `test` block!
         let full = r##"
+use std.*
 enum Status { Ok, Err }
 schema Metric { ts: Int, raw: Bytes, buf: Handle }
 
@@ -1435,6 +1457,7 @@ test "store action and command signal flow" {
     #[test]
     fn prismatic_readiness_desktop_primitives_multi_arg_events_reduce_narrow_capture_and_ffi() {
         let src = r##"
+use std.*
 theme {
   surface: "#ffffff"
   accent: "#0ea5e9"
@@ -1619,6 +1642,7 @@ component Main {
     #[test]
     fn stable_keyed_node_ids_and_insert_move_patches() {
         let src = r#"
+use std.*
 source Rows {
   query list() : List(Any)
 }
@@ -1711,6 +1735,7 @@ ports = ["ports/garnet.port.json"]
         std::fs::write(
             &view_path,
             r#"
+use std.*
 widget LineChart {
   property data : Any
 }
@@ -1835,6 +1860,7 @@ component Main {
         // 1. Fully-qualified `<gtk4::HeaderBar>` + `use android::{TopAppBar as MobileBar, BottomSheet}`
         //    wrapped cleanly inside `when target` guards!
         let valid_src = r##"
+use std.*
 use android::{TopAppBar as MobileBar, BottomSheet}
 
 component Main {
@@ -1946,6 +1972,7 @@ component Main {
 
         // 3. Compile-time errors: unknown prop, unknown slot, disallowed default children, unknown event!
         let bad_slot = r#"
+use std.*
 use gtk4::HeaderBar
 component Main {
   fun render {
@@ -1959,6 +1986,7 @@ component Main {
         assert!(err_slot.message.contains("has no slot named `footer`"), "{}", err_slot.message);
 
         let bad_default_child = r#"
+use std.*
 use gtk4::HeaderBar
 component Main {
   fun render {
@@ -1980,6 +2008,7 @@ component Main {
 
         // 4. Inline `port gtk4 { provides component ... }` works with `use gtk4::HeaderBar` without `.port.json`!
         let inline_port_src = r#"
+use std.*
 port custom {
   form: desktop
   provides component Ribbon {
@@ -2294,6 +2323,7 @@ packs = ["adwaita.pack.yuai"]
 
         // Guarded `pack(adwaita)` passes across `[linux, bare_gtk, web]` AND auto-merges `std::Image`!
         let multi_app_src = r#"
+use std.Column
 use std::Image
 
 component Main {
@@ -2391,6 +2421,7 @@ component Main {
     #[test]
     fn signal_first_bound_commands_module_signals_target_signals_and_is_variant() {
         let src = r##"
+use std.*
 enum Severity { Info, Warning, Critical }
 
 source Todos {
@@ -2563,6 +2594,7 @@ component App {
 
         // 6. Compile-time check: invoking bound command during render is rejected
         let bad_render_call = r#"
+use std.*
 source Todos { command toggle(id: Int) : Result(String, Any) }
 component Bad {
   signal toggle = Todos.toggle
@@ -2578,6 +2610,7 @@ component Bad {
     #[test]
     fn streamlined_type_unions_target_expr_predicates_render_block_interp_elseif_and_utf8() {
         let src = r##"
+use std.*
 target compact = Target.form == "mobile" || Target.width < 640
 
 type Item {
@@ -2686,6 +2719,7 @@ component Main {
     #[test]
     fn parameterized_style_when_target_does_not_clobber_base_var() {
         let src = r##"
+use std.*
 component Main {
   signal selected = true
 
@@ -2717,6 +2751,7 @@ component Main {
     #[test]
     fn user_component_forwards_caller_style_into_when_target_root() {
         let src = r#"
+use std.*
 component Card {
   render {
     {when target {
@@ -2740,6 +2775,69 @@ component Main {
         let html_out = html::render_nodes_html(&vm.rendered);
         assert!(html_out.contains("y-Main-outer"), "forwarded style class missing:\n{html_out}");
         assert!(html_out.contains("Inside"), "slot child missing:\n{html_out}");
+    }
+
+    #[test]
+    fn dot_namespace_components_and_use_group_imports() {
+        let src = r#"
+module ui {
+  use std.*
+  component Badge {
+    property label: String
+    render {
+      <Span>{label}</Span>
+    }
+  }
+  component Panel {
+    render {
+      <Column><slot /></Column>
+    }
+  }
+}
+
+use ui.{Badge, Panel as Card}
+
+component Main {
+  style outer { padding: 8px; }
+  render {
+    <Card::outer>
+      <Badge label="Direct" />
+      <ui.Badge::outer label="Qualified" />
+    </Card>
+  }
+}
+"#;
+        let bundle = compile(src).expect("compile dot-namespace + use group");
+        let (vm, _) = Vm::init(bundle, Route { path: "/".into(), params: BTreeMap::new() });
+        let html_out = html::render_nodes_html(&vm.rendered);
+        assert!(html_out.contains("Direct"), "got: {html_out}");
+        assert!(html_out.contains("Qualified"), "got: {html_out}");
+        assert!(html_out.contains("y-Main-outer"), "got: {html_out}");
+
+        // Also verify syntax highlighter recognizes `<ios.NavigationStack::shell>` as a tag token
+        let toks = highlight::tokenize("<ios.NavigationStack::shell>", "yuai");
+        assert_eq!(toks.len(), 1);
+        assert_eq!(toks[0].kind, "tag");
+        assert_eq!(toks[0].text, "<ios.NavigationStack::shell>");
+    }
+
+    #[test]
+    fn bare_global_components_are_rejected_without_use_or_namespace() {
+        let bare = r#"
+component Main {
+  render {
+    <Column>
+      <Text>"Hello"</Text>
+    </Column>
+  }
+}
+"#;
+        let err = compile(bare).expect_err("bare <Column> must fail without use or namespace");
+        assert!(
+            err.message.contains("use std.Column") && err.message.contains("<std.Column>"),
+            "unexpected error: {}",
+            err.message
+        );
     }
 
     fn find_all_tag_ids(nodes: &[RenderedNode], target: &str) -> Vec<u32> {

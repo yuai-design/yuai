@@ -367,6 +367,17 @@ fn compile_parsed_modules(
         }
     }
 
+    // Register all portable standard library primitives under the `std` namespace
+    // so they must be qualified (`<std.Column>`) or imported (`use std.{Column, Row}` / `use std.*`).
+    for &prim in crate::ir::PORTABLE_PRIMITIVES {
+        let q = format!("std::{}", prim);
+        global_symbols.insert(q);
+        let members = ns_members.entry("std".to_string()).or_default();
+        if !members.iter().any(|m| m == prim) {
+            members.push(prim.to_string());
+        }
+    }
+
     // Register components/styles/enums/functions from loaded manifest bundles (e.g. `module std` inside `.port.yuai`)
     for mb in manifest_bundles {
         for c in &mb.components {
@@ -655,7 +666,7 @@ fn compile_parsed_modules(
             if let Some(at) = active_targets {
                 prune_inactive_target_arms(&mut w.fallback, at, &merged_targets);
             }
-            resolve_ui_scopes(&mut w.fallback, &scope, &component_symbols);
+            resolve_ui_scopes(&mut w.fallback, &scope, &component_symbols)?;
             merged_widgets.push(w);
         }
         for p in pm.ports {
@@ -688,7 +699,7 @@ fn compile_parsed_modules(
             if let Some(at) = active_targets {
                 prune_inactive_target_arms(&mut c.render, at, &merged_targets);
             }
-            resolve_ui_scopes(&mut c.render, &scope, &component_symbols);
+            resolve_ui_scopes(&mut c.render, &scope, &component_symbols)?;
             merged_components.push(c);
         }
         for mut t in pm.tests {
@@ -735,16 +746,78 @@ fn compile_parsed_modules(
                 let entry = per_comp_arms
                     .entry(c.name.clone())
                     .or_insert_with(|| (c.clone(), Vec::new()));
-                // Merge any component-local styles from each target's adapter
+                // Merge any component-local styles, properties, and events from each target's adapter
                 for st in &c.styles {
                     if !entry.0.styles.iter().any(|s| s.name == st.name) {
                         entry.0.styles.push(st.clone());
                     }
                 }
+                for prop in &c.properties {
+                    if !entry.0.properties.iter().any(|p| p.name == prop.name) {
+                        entry.0.properties.push(prop.clone());
+                    }
+                }
+                for ev in &c.events {
+                    if !entry.0.events.iter().any(|e| e.name == ev.name) {
+                        entry.0.events.push(ev.clone());
+                    }
+                }
                 entry.1.push((pred, c.render.clone()));
             }
         }
-        for (_, (mut comp, arms)) in per_comp_arms {
+        for (_, (mut comp, mut arms)) in per_comp_arms {
+            // If this is a portable `std::*` primitive with target-specific adapters (e.g. `ios`),
+            // synthesize a fallback `TargetPredicate::Any` arm that renders the portable element
+            // directly so targets without a custom adapter (e.g. `web`, `tui`) still render it
+            // with all props, events, styles, and slotted children intact!
+            if let Some(prim) = comp
+                .name
+                .strip_prefix("std::")
+                .filter(|p| crate::ir::is_portable_primitive(p))
+            {
+                if !arms.iter().any(|(p, _)| *p == TargetPredicate::Any) {
+                    let fallback_attrs: Vec<AttrBinding> = comp
+                        .properties
+                        .iter()
+                        .map(|p| AttrBinding {
+                            name: p.name.clone(),
+                            value: Chunk {
+                                ops: vec![Op::LoadVar(p.name.clone())],
+                            },
+                        })
+                        .collect();
+                    let fallback_events: Vec<EventBinding> = comp
+                        .events
+                        .iter()
+                        .map(|ev| {
+                            let params: Vec<String> =
+                                ev.params.iter().map(|p| p.name.clone()).collect();
+                            let mut ops: Vec<Op> =
+                                params.iter().map(|n| Op::LoadVar(n.clone())).collect();
+                            ops.push(Op::EmitEvent {
+                                event: ev.name.clone(),
+                                arg_count: params.len(),
+                            });
+                            EventBinding {
+                                event: ev.name.clone(),
+                                params,
+                                handler: Chunk { ops },
+                            }
+                        })
+                        .collect();
+                    arms.push((
+                        TargetPredicate::Any,
+                        vec![UiNode::Element {
+                            tag: prim.to_string(),
+                            style_ref: None,
+                            extra_styles: Vec::new(),
+                            attrs: fallback_attrs,
+                            events: fallback_events,
+                            children: vec![UiNode::Slot { name: None }],
+                        }],
+                    ));
+                }
+            }
             if arms.len() > 1 {
                 comp.render = vec![UiNode::WhenTarget { arms }];
             } else if let Some((pred, body)) = arms.into_iter().next() {
@@ -1492,7 +1565,7 @@ fn resolve_ui_scopes(
     nodes: &mut [UiNode],
     scope: &std::collections::BTreeMap<String, String>,
     component_symbols: &BTreeSet<String>,
-) {
+) -> Result<(), CompileError> {
     for node in nodes {
         match node {
             UiNode::TextExpr(chunk) => resolve_chunk_scopes(chunk, scope),
@@ -1505,9 +1578,9 @@ fn resolve_ui_scopes(
                 children,
             } => {
                 // Check if a lowercase/qualified tag resolves to a target/pack/module component:
-                // 1) `<web::img::cover />` parsed as tag="web", style_ref=Some("img"), extra_styles=["cover"]
-                // 2) `<web::div::card>...</web::div>` parsed as tag="web::div", style_ref=Some("card")
-                // 3) `use web::img; <img::cover />` parsed as tag="img", style_ref=Some("cover")
+                // 1) `<web.img::cover />` or `<web::img::cover />`
+                // 2) `<web.div::card>...</web.div>`
+                // 3) `use web.img; <img::cover />`
                 let mut promoted_name: Option<String> = None;
                 let mut consumed_first_style = false;
 
@@ -1562,7 +1635,7 @@ fn resolve_ui_scopes(
                         resolve_chunk_scopes(&mut ev.handler, scope);
                     }
                     let mut kids = std::mem::take(children);
-                    resolve_ui_scopes(&mut kids, scope, component_symbols);
+                    resolve_ui_scopes(&mut kids, scope, component_symbols)?;
                     let _ = &mut props;
                     *node = UiNode::ComponentRef {
                         name: comp_name,
@@ -1573,6 +1646,45 @@ fn resolve_ui_scopes(
                         children: kids,
                     };
                     continue;
+                }
+
+                // Enforce explicit namespace or `use` import: zero implicit global components.
+                if let Some(prim) = tag.strip_prefix("std::").map(str::to_string) {
+                    if is_portable_primitive(&prim) {
+                        *tag = prim;
+                    } else {
+                        return Err(CompileError {
+                            message: format!("undefined component `<std.{prim}>`"),
+                            line: 1,
+                            col: 1,
+                        });
+                    }
+                } else if !tag.contains("::") {
+                    if let Some(resolved) = scope.get(tag.as_str()) {
+                        if let Some(prim) = resolved.strip_prefix("std::") {
+                            if is_portable_primitive(prim) {
+                                *tag = prim.to_string();
+                            }
+                        } else {
+                            *tag = resolved.clone();
+                        }
+                    } else if is_portable_primitive(tag) {
+                        return Err(CompileError {
+                            message: format!(
+                                "undefined component `<{tag}>`; qualify it as `<std.{tag}>` or import it with `use std.{tag}` (or `use std.*`)"
+                            ),
+                            line: 1,
+                            col: 1,
+                        });
+                    } else {
+                        return Err(CompileError {
+                            message: format!(
+                                "undefined component `<{tag}>`; qualify it with its target namespace (e.g. `<web.{tag}>`, `<ios.{tag}>`) or import it with `use`"
+                            ),
+                            line: 1,
+                            col: 1,
+                        });
+                    }
                 }
 
                 for sref in style_ref.iter_mut().chain(extra_styles.iter_mut()) {
@@ -1589,22 +1701,22 @@ fn resolve_ui_scopes(
                 for ev in events {
                     resolve_chunk_scopes(&mut ev.handler, scope);
                 }
-                resolve_ui_scopes(children, scope, component_symbols);
+                resolve_ui_scopes(children, scope, component_symbols)?;
             }
             UiNode::WhenValue { expr, arms } => {
                 resolve_chunk_scopes(expr, scope);
                 for (_, body) in arms {
-                    resolve_ui_scopes(body, scope, component_symbols);
+                    resolve_ui_scopes(body, scope, component_symbols)?;
                 }
             }
             UiNode::WhenTarget { arms } => {
                 for (_, body) in arms {
-                    resolve_ui_scopes(body, scope, component_symbols);
+                    resolve_ui_scopes(body, scope, component_symbols)?;
                 }
             }
             UiNode::Let { value, body, .. } => {
                 resolve_chunk_scopes(value, scope);
-                resolve_ui_scopes(body, scope, component_symbols);
+                resolve_ui_scopes(body, scope, component_symbols)?;
             }
             UiNode::For {
                 list_expr,
@@ -1616,7 +1728,7 @@ fn resolve_ui_scopes(
                 if let Some(k) = key_expr {
                     resolve_chunk_scopes(k, scope);
                 }
-                resolve_ui_scopes(body, scope, component_symbols);
+                resolve_ui_scopes(body, scope, component_symbols)?;
             }
             UiNode::If {
                 cond,
@@ -1624,8 +1736,8 @@ fn resolve_ui_scopes(
                 else_branch,
             } => {
                 resolve_chunk_scopes(cond, scope);
-                resolve_ui_scopes(then_branch, scope, component_symbols);
-                resolve_ui_scopes(else_branch, scope, component_symbols);
+                resolve_ui_scopes(then_branch, scope, component_symbols)?;
+                resolve_ui_scopes(else_branch, scope, component_symbols)?;
             }
             UiNode::ComponentRef {
                 name,
@@ -1636,6 +1748,41 @@ fn resolve_ui_scopes(
                 children,
             } => {
                 *name = resolve_name(name, scope);
+                // Support aliased std imports like `use std.{Button as Btn}; <Btn>`
+                if let Some(prim) = name.strip_prefix("std::").map(str::to_string) {
+                    if is_portable_primitive(&prim) {
+                        for sref in style_ref.iter_mut().chain(extra_styles.iter_mut()) {
+                            if let Some(resolved) = scope.get(sref.name.as_str()) {
+                                sref.name = resolved.clone();
+                            }
+                            for arg in &mut sref.args {
+                                resolve_chunk_scopes(arg, scope);
+                            }
+                        }
+                        let attrs = std::mem::take(props)
+                            .into_iter()
+                            .map(|(k, mut v)| {
+                                resolve_chunk_scopes(&mut v, scope);
+                                AttrBinding { name: k, value: v }
+                            })
+                            .collect();
+                        let mut evs = std::mem::take(events);
+                        for ev in &mut evs {
+                            resolve_chunk_scopes(&mut ev.handler, scope);
+                        }
+                        let mut kids = std::mem::take(children);
+                        resolve_ui_scopes(&mut kids, scope, component_symbols)?;
+                        *node = UiNode::Element {
+                            tag: prim,
+                            style_ref: style_ref.take(),
+                            extra_styles: std::mem::take(extra_styles),
+                            attrs,
+                            events: evs,
+                            children: kids,
+                        };
+                        continue;
+                    }
+                }
                 for sref in style_ref.iter_mut().chain(extra_styles.iter_mut()) {
                     if let Some(resolved) = scope.get(sref.name.as_str()) {
                         sref.name = resolved.clone();
@@ -1650,17 +1797,20 @@ fn resolve_ui_scopes(
                 for ev in events {
                     resolve_chunk_scopes(&mut ev.handler, scope);
                 }
-                resolve_ui_scopes(children, scope, component_symbols);
+                resolve_ui_scopes(children, scope, component_symbols)?;
             }
             UiNode::HostListener { events } => {
                 for ev in events {
                     resolve_chunk_scopes(&mut ev.handler, scope);
                 }
             }
-            UiNode::SlotFill { children, .. } => resolve_ui_scopes(children, scope, component_symbols),
+            UiNode::SlotFill { children, .. } => {
+                resolve_ui_scopes(children, scope, component_symbols)?;
+            }
             _ => {}
         }
     }
+    Ok(())
 }
 
 mod tests_dsl;
@@ -2786,7 +2936,7 @@ impl<'a> Parser<'a> {
             }
             let seg = self.parse_ident()?;
             prefix.push(seg);
-            if !self.consume_str("::") {
+            if !(self.consume_str(".") || self.consume_str("::")) {
                 self.skip_ws();
                 let alias = if self.consume_word("as") {
                     Some(self.parse_ident()?)
@@ -3483,7 +3633,7 @@ impl<'a> Parser<'a> {
         Ok(name)
     }
 
-    fn parse_closing_tag_name(&mut self) -> Result<String, CompileError> {
+    fn parse_colon_path(&mut self) -> Result<String, CompileError> {
         let mut name = self.parse_ident()?;
         while self.peek_str("::") {
             self.advance();
@@ -3495,14 +3645,42 @@ impl<'a> Parser<'a> {
         Ok(name)
     }
 
+    fn parse_closing_tag_name(&mut self) -> Result<String, CompileError> {
+        let mut name = self.parse_ident()?;
+        loop {
+            if self.peek_str(".") {
+                self.advance();
+                let seg = self.parse_ident()?;
+                name.push_str("::");
+                name.push_str(&seg);
+            } else if self.peek_str("::") {
+                self.advance();
+                self.advance();
+                let seg = self.parse_ident()?;
+                name.push_str("::");
+                name.push_str(&seg);
+            } else {
+                break;
+            }
+        }
+        Ok(name)
+    }
+
     fn parse_element(&mut self) -> Result<UiNode, CompileError> {
         self.expect_str("<")?;
         let first_seg = self.parse_ident()?;
         let mut raw_segs: Vec<(String, Vec<Chunk>, bool)> = vec![(first_seg, Vec::new(), false)];
+        let mut dot_seg_count = 1usize;
 
-        // Parse all `::segment[(args)]` segments first so closing tags and scope resolution
-        // can unambiguously distinguish `<web::div::card>...</web::div>`, `<web::img src={u} />`,
-        // `<li::item(x)>...</li>`, `<components::Hero::banner />`, and `<Column::hero::wide>`.
+        // Dot-separated namespace path: `<ios.NavigationStack::shell>`, `<web.div::card>`, `<a.b.Hero>`
+        while self.peek_str(".") {
+            self.advance();
+            let next_seg = self.parse_ident()?;
+            raw_segs.push((next_seg, Vec::new(), false));
+            dot_seg_count += 1;
+        }
+
+        // Parse `::segment[(args)]` style segments (and legacy `::` namespace paths for backwards compatibility).
         while self.peek_str("::") {
             self.advance();
             self.advance();
@@ -3527,17 +3705,18 @@ impl<'a> Parser<'a> {
             raw_segs.push((next_seg, args, had_parens));
         }
 
-        // Initial split between tag path and style refs:
-        // Consume lowercase namespace prefixes leading into an Uppercase segment (`components::Hero`),
-        // otherwise keep the first segment as `tag` and treat remaining segments as candidate style refs
-        // (which closing-tag matching or `resolve_ui_scopes` can promote for lowercase target components like `<web::img />`).
-        let mut tag_seg_count = 1usize;
-        if raw_segs[0]
-            .0
-            .chars()
-            .next()
-            .map(|c| c.is_lowercase())
-            .unwrap_or(false)
+        // Split between tag path and style refs:
+        // If dot-separated namespace segments were written (`<ios.NavigationStack::shell>` or `<web.div::card>`),
+        // the dot segments are unambiguously the tag name and every `::` segment is a style ref.
+        // Otherwise fall back to legacy `::` namespace prefix detection.
+        let mut tag_seg_count = dot_seg_count;
+        if dot_seg_count == 1
+            && raw_segs[0]
+                .0
+                .chars()
+                .next()
+                .map(|c| c.is_lowercase())
+                .unwrap_or(false)
         {
             while tag_seg_count < raw_segs.len() {
                 let (ref seg, _, had_parens) = raw_segs[tag_seg_count];
@@ -3627,6 +3806,7 @@ impl<'a> Parser<'a> {
         let mut events = Vec::new();
         let mut props = Vec::new();
         let last_seg = tag.rsplit("::").next().unwrap_or(&tag);
+        let std_base = tag.strip_prefix("std::").unwrap_or(&tag);
         let is_slot_fill = tag == "Slot";
         let is_component = !is_slot_fill
             && last_seg
@@ -3634,7 +3814,7 @@ impl<'a> Parser<'a> {
                 .next()
                 .map(|c| c.is_uppercase())
                 .unwrap_or(false)
-            && !is_portable_primitive(&tag);
+            && !is_portable_primitive(std_base);
 
         loop {
             self.skip_ws();
@@ -3649,9 +3829,9 @@ impl<'a> Parser<'a> {
                 self.expect_str("{")?;
                 let var_name = self.parse_ident()?;
                 self.expect_str("}")?;
-                let is_bool_control = matches!(tag.as_str(), "Checkbox" | "Toggle");
+                let is_bool_control = matches!(std_base, "Checkbox" | "Toggle");
                 let value_attr = if is_bool_control { "checked" } else { "value" };
-                let event_name = if is_bool_control || tag == "Select" {
+                let event_name = if is_bool_control || std_base == "Select" {
                     "change"
                 } else {
                     "input"

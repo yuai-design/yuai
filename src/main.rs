@@ -560,7 +560,9 @@ fn scaffold_project(
     );
     fs::write(dir.join("yuai.toml"), yuai_toml)?;
 
-    let main_yuai = r##"type Note {
+    let main_yuai = r##"use std.{Column, Row, Heading, Input, Button, Text}
+
+type Note {
   id: ID
   text: String
 }

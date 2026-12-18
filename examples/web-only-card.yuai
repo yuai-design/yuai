@@ -1,3 +1,5 @@
+use std.*
+
 component WebCard {
   style card {
     padding: 1rem;

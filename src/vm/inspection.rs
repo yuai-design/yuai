@@ -155,6 +155,7 @@ mod tests {
     fn inspection_preserves_wire_output_and_cache_hits() {
         let bundle = crate::compile(
             r#"
+use std.*
 component Leaf { fun render { <Button>"A"</Button> } }
 component Main {
   state count = 0

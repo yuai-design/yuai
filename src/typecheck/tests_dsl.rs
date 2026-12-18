@@ -193,7 +193,8 @@ fn pattern(b: &Bundle, subject: Option<&ComponentDef>, p: &TestPattern, mount: b
         .get_component(name)
         .map(|c| &c.properties)
         .or_else(|| b.get_widget(name).map(|w| &w.properties));
-    if props.is_none() && !is_portable_primitive(name) && name != "Slot" {
+    let prim_name = name.strip_prefix("std::").unwrap_or(name);
+    if props.is_none() && !is_portable_primitive(prim_name) && name != "Slot" {
         return Err(format!("unknown component <{name}>"));
     }
     if name == "Slot" && !matches!(p.props.get("name"), Some(Value::String(_))) {
@@ -250,7 +251,7 @@ fn check_step(b: &Bundle, subject: Option<&ComponentDef>, step: &TestStep) -> Ch
         } => {
             if b.get_component(&root.name).is_none()
                 && b.get_widget(&root.name).is_none()
-                && !is_portable_primitive(&root.name)
+                && !is_portable_primitive(root.name.strip_prefix("std::").unwrap_or(&root.name))
             {
                 return Err(format!("unknown component {}", root.name));
             }

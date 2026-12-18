@@ -20,21 +20,21 @@ component TodoList {
   }
 
   fun render {
-    <section>
-      <h1>"Yuai Todos"</h1>
-      <input value={filter} onInput={v => filter = v} placeholder="Filter todos..." />
+    <web.section>
+      <web.h1>"Yuai Todos"</web.h1>
+      <web.input value={filter} onInput={v => filter = v} placeholder="Filter todos..." />
       {when Todos.list(filter: filter) {
-        Pending => <p>"Loading todos..."</p>
-        Failed(err) => <p>"Error: #{err}"</p>
+        Pending => <web.p>"Loading todos..."</web.p>
+        Failed(err) => <web.p>"Error: #{err}"</web.p>
         Ready(todos) =>
-          <ul>
+          <web.ul>
             {for todo of todos key todo.id {
-              <li::item(todo.done) onClick={Todos.toggle(id: todo.id)}>
+              <web.li::item(todo.done) onClick={Todos.toggle(id: todo.id)}>
                 {todo.title}
-              </li>
+              </web.li>
             }}
-          </ul>
+          </web.ul>
       }}
-    </section>
+    </web.section>
   }
 }

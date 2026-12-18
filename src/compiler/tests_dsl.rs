@@ -15,14 +15,27 @@ pub(super) fn resolve(
         }
         // Resolve the longest declared prefix before interpreting ::style.
         let mut name = p.name.as_str();
-        while !symbols.contains(name) {
+        while !symbols.contains(name)
+            && !name
+                .strip_prefix("std::")
+                .is_some_and(crate::ir::is_portable_primitive)
+        {
             let Some((prefix, style)) = name.rsplit_once("::") else {
                 break;
             };
             p.styles.insert(0, style.to_owned());
             name = prefix;
         }
-        p.name = resolve_name(name, scope);
+        let resolved = resolve_name(name, scope);
+        p.name = if symbols.contains(resolved.as_str()) {
+            resolved
+        } else {
+            resolved
+                .strip_prefix("std::")
+                .filter(|prim| crate::ir::is_portable_primitive(prim))
+                .map(str::to_string)
+                .unwrap_or(resolved)
+        };
         for c in &mut p.children {
             pattern(c, scope, symbols)
         }
@@ -281,7 +294,7 @@ impl Parser<'_> {
                             TestObservation::Pattern(p, count)
                         }
                         _ => {
-                            let name = self.parse_closing_tag_name()?;
+                            let name = self.parse_colon_path()?;
                             if self.peek_ws_char() == Some('.') {
                                 TestObservation::Request(self.test_call(name)?)
                             } else {
@@ -300,7 +313,7 @@ impl Parser<'_> {
                     }
                 }
                 "provide" | "provide_err" | "stream" | "reply" | "reply_err" => {
-                    let source = self.parse_closing_tag_name()?;
+                    let source = self.parse_colon_path()?;
                     let call = self.test_call(source)?;
                     let failed = self.test_word("Failed");
                     let delivery = if failed {

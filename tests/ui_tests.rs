@@ -29,6 +29,7 @@ fn local_subject_helpers_events_styles_and_named_slots() {
     pass(
         compile(
             r##"
+use std.*
 fun twice(n: Int): Int { n * 2 }
 test "module pure helper" { expect twice(4) == 8 }
 component Editor {
@@ -58,6 +59,7 @@ component Editor {
   }
 }
 module nested {
+  use std.*
   component Greeting {
     property name: String = "Hello"
     fun render { <Text>{name}</Text> }
@@ -76,6 +78,7 @@ test "external mount" {
 }
 
 const TASKS: &str = r#"
+use std.*
 schema Task { id: Int title: String }
 source Tasks {
   query list(project: Int): List(Task)
@@ -186,7 +189,8 @@ provide Tasks.list(project: 7) []
         "invalidation",
     );
     fails(
-        r#"source Jobs { command run(): Bool }
+        r#"use std.*
+source Jobs { command run(): Bool }
 component Main { fun render { <Button onClick={Jobs.run()} /> }}
 test "ambiguous" { render <Main /> send click() <Button /> send click() <Button /> provide Jobs.run() true }"#,
         "ambiguous Jobs.run",
@@ -198,6 +202,7 @@ fn host_inputs_and_stream_delivery() {
     pass(
         compile(
             r#"
+use std.*
 source Feed { stream rows(): Any stream cpu(): Int }
 component App {
   state open = false
@@ -243,6 +248,7 @@ fn real_component_cache_reuses_inspection_and_public_bindings() {
     pass(
         compile(
             r#"
+use std.*
 component Choice {
   property label: String
   event pick(value: String)
@@ -367,7 +373,7 @@ component Main {
     <std::Button label="Delete" disabled={disabled} onClick={disabled = true} />
     {when target {
       pack(adwaita) => <adwaita::Banner title="Refreshing" onButtonClick={disabled = false} />
-      _ => <Text>"Fallback"</Text>
+      _ => <std.Text>"Fallback"</std.Text>
     }}
   }
   test "local profile" {
@@ -424,6 +430,7 @@ fn failed_queries_and_raw_streams_use_the_live_host_boundary() {
     pass(
         compile(
             r#"
+use std.*
 source Data { query first(): String stream count(): Int }
 component Main {
   state active = true
@@ -453,7 +460,8 @@ component Main {
         .unwrap(),
     );
     fails(
-        r#"component App { fun render { <Text>"Saved changes"</Text> }
+        r#"use std.*
+component App { fun render { <Text>"Saved changes"</Text> }
       test "exact" { expect "Saved" }
     }"#,
         "Saved changes",
@@ -465,6 +473,7 @@ fn scoped_input_public_events_and_invalid_mounts() {
     pass(
         compile(
             r#"
+use std.*
 component Field {
   event valueChanged(id: Int, text: String)
   state draft = ""

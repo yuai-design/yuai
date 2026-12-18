@@ -49,6 +49,7 @@ fn find_json_tag_ids(nodes: &[serde_json::Value], target: &str) -> Vec<u32> {
 #[test]
 fn c_ffi_full_lifecycle_round_trip() {
     let src = r##"
+use std.*
 theme {
   accent: #2266cc;
   when target {
@@ -273,6 +274,7 @@ component Main {
 #[test]
 fn binary_ybc_and_ysnap_determinism_and_forgery_rejection() {
     let src = r##"
+use std.*
 source Notes {
   query list() : List(String)
 }
@@ -394,6 +396,7 @@ component NotesApp {
 #[test]
 fn signal_reactivity_graph_unions_bound_commands_target_quotes_and_elseif() {
     let src = r##"
+use std.*
 type Status =
   | Ready
   | Degraded(reason: String)
@@ -598,6 +601,7 @@ component App {
 fn error_diagnostics_render_commands_observation_exhaustiveness_and_utf8_ports() {
     // 1. Invalid direct command call during render
     let direct_render_cmd = r#"
+use std.*
 source Jobs { command run(id: Int) : Result(Bool, String) }
 component Bad {
   render {
@@ -614,6 +618,7 @@ component Bad {
 
     // 2. Invalid bound command call during render
     let bound_render_cmd = r#"
+use std.*
 source Jobs { command run(id: Int) : Result(Bool, String) }
 component Bad {
   signal run = Jobs.run
@@ -631,6 +636,7 @@ component Bad {
 
     // 3. Direct `Source.cmd` observation (both `when Source.cmd` and `{Source.cmd}` in render)
     let global_when_cmd = r#"
+use std.*
 source Jobs { command run(id: Int) : Result(Bool, String) }
 component Bad {
   render {
@@ -649,6 +655,7 @@ component Bad {
     );
 
     let direct_obs_render = r#"
+use std.*
 source Jobs { command run(id: Int) : Result(Bool, String) }
 component Bad {
   render {
@@ -665,6 +672,7 @@ component Bad {
 
     // 4. Non-exhaustive `when` on `type` tagged union
     let non_exhaustive = r#"
+use std.*
 type AuthState =
   | SignedOut
   | SigningIn
@@ -689,6 +697,7 @@ component Bad {
 
     // 5. UTF-8 punctuation in `ports::check_source` (must not panic and must accurately diagnose)
     let utf8_src = r##"
+use std.*
 component CopyCard {
   style card {
     padding: 1rem;
@@ -716,6 +725,7 @@ component CopyCard {
 #[test]
 fn bind_two_way_input_and_checkbox_sugar() {
     let src = r##"
+use std.*
 component FormDemo {
   signal name = "Aloha"
   signal agreed = false
@@ -759,6 +769,7 @@ component FormDemo {
 fn textarea_primitive_hot_reload_force_rerender_and_bare_paths() {
     // 1. <Textarea bind={body} /> compiles and updates reactively
     let v1 = r##"
+use std.*
 component NoteEditor {
   signal body = "Hello"
   render {
@@ -795,6 +806,7 @@ component NoteEditor {
 #[test]
 fn ergonomics_when_expr_render_let_conditional_emit_format_and_pseudo_styles() {
     let src = r##"
+use std.*
 type Mood = Sunny | Breezy | Cozy
 
 component Chip {
@@ -889,6 +901,7 @@ component Main {
 #[test]
 fn lazy_derived_streams_cache_eviction_on_unsubscribe_and_manual_query_refresh() {
     let src = r##"
+use std.*
 source Ticker {
   stream price() : Int
 }
@@ -1011,6 +1024,7 @@ component Main {
 fn hardening_pruning_recursion_budget_sanitization_and_out_of_order_refresh() {
     // 1. URL & CSS custom property sanitization
     let xss_src = r##"
+use std.*
 component Main {
   signal badUrl = "javascript:alert(1)"
   signal goodUrl = "https://yuai-design.github.io"
@@ -1037,6 +1051,7 @@ component Main {
 
     // 2. Infinite recursion is bounded by max_call_depth (no stack overflow)
     let rec_src = r##"
+use std.*
 component Main {
   fun spin(n: Int) : Int {
     spin(n + 1)
@@ -1052,6 +1067,7 @@ component Main {
 
     // 3. Unmounted child instance_state is pruned + out-of-order refresh seq is ignored
     let prune_src = r##"
+use std.*
 source Data {
   query val() : String
 }
